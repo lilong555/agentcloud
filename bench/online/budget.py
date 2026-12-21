@@ -166,9 +166,12 @@ class Budget:
             )
             while p.paused:
                 now = self.clock()
-                if now - start > 90:
+                if now - start >= 90:
+                    del self.programs[sid]
+                    self.events.append(dict(event="timeout", session=sid))
+                    self.lock.notify_all()
                     raise TimeoutError("logical admission deadline")
-                self.lock.wait(max(0.001, self.tick - now))
+                self.lock.wait(max(0.001, min(self.tick, start + 90) - now))
                 self.reevaluate(self.clock())
             return self.clock() - start, reason
 

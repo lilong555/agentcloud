@@ -30,6 +30,7 @@ COUNTS = json.loads(Path(__file__).with_name("counts.json").read_text())
 LIMIT = 64
 ORDERS = ("ABDC", "CDBA")
 BASELINE_ARM = "C"  # Exponential ACTING decay, inference before sandbox restore.
+COORDINATION_ORDERS = ("ICJ", "CJI", "JIC")
 
 
 def tool(box, item):
@@ -92,7 +93,9 @@ def execute_stage(tools, execute):
             execute(pair)
 
 
-def run_one(folder, base, token, budget, detached, index, begin):
+def run_one(
+    folder, base, token, budget, detached, index, begin, queued_inference=False
+):
     from adapters.deerflow.provider import (
         AgentCloudSandbox,
         TOOL_LOGICAL_ID,
@@ -104,7 +107,7 @@ def run_one(folder, base, token, budget, detached, index, begin):
     sid = folder.name + "-s" + str(index)
     initial = begin + index * 0.05
     time.sleep(max(0, initial - time.time()))
-    state = create(shared, sid)
+    state = create(shared, sid, queued_inference=queued_inference)
     epoch = state["epoch"]
     box = AgentCloudSandbox(sid, shared, epoch)
     identity = None
@@ -129,12 +132,13 @@ def run_one(folder, base, token, budget, detached, index, begin):
     commit()
     origin = initial
     waiting = False
+    idle_id = None
     for turn, i, msgs, tools in timeline(run):
         direct = i == 0
         if turn and direct:
             origin = turns[0]["end"] + gap / 1e9
             time.sleep(max(0, origin - time.time()))
-            idle(shared, sid, epoch, "END")
+            idle(shared, sid, epoch, "END", idle_id)
             state = wait_state(shared, sid, {"SUSPENDED", "RUNNING"})
             waiting = state["state"] == "SUSPENDED"
             task["return_state"] = state["state"]
@@ -188,6 +192,20 @@ def run_one(folder, base, token, budget, detached, index, begin):
                 "cross-turn report mismatch",
             )
         if not turn and direct:
+            if state["state"] == "WAITING_CAPACITY":
+                original = state
+                state = wait_state(shared, sid, {"RUNNING"})
+                require(
+                    state["epoch"] == epoch
+                    and state["gate"] == "OPEN"
+                    and state["actor_uid"]
+                    and (
+                        not original.get("actor_uid")
+                        or state["actor_uid"] == original["actor_uid"]
+                    ),
+                    "initial handoff identity mismatch",
+                )
+            task["before_first_operation"] = time.time()
             identity = memory(shared, sid, epoch, True)
             for file, content in MODEL_FILES.items():
                 box.write_file(file, content)
@@ -202,12 +220,14 @@ def run_one(folder, base, token, budget, detached, index, begin):
                 TOOL_SUBOP.reset(sub)
                 TOOL_LOGICAL_ID.reset(op)
 
+        records[-1]["tool_start"] = time.time()
         execute_stage(tools, execute)
         records[-1].update(tool_count=len(tools), stage_end=time.time())
         if not tools:
             turns.append(dict(turn=turn, origin=origin, end=time.time()))
             if turn == 0:
-                idle(shared, sid, epoch, "START")
+                idle_id = logical
+                idle(shared, sid, epoch, "START", idle_id)
         commit()
     task["completed"] = time.time()
     shared.lifecycle(sid, "suspend", epoch, "terminal")
@@ -292,10 +312,12 @@ def main():
     import adapters.deerflow.provider  # noqa: F401 -- preload before the fixed arrival schedule
 
     trials = []
+    coordinated = os.environ.get("STAGE") == "coordination"
+    orders = COORDINATION_ORDERS if coordinated else ORDERS
     plan = dict(
         revision=os.environ["GITHUB_SHA"],
         run=os.environ["GITHUB_RUN_ID"],
-        orders=ORDERS,
+        orders=orders,
         baseline_arm=BASELINE_ARM,
         panel=PANEL,
         logical_capacity=CAPACITY,
@@ -303,13 +325,17 @@ def main():
         counts=sha(text(COUNTS).encode()),
         ttl_s=30,
     )
+    if coordinated:
+        plan["study"] = "coordination"
     save(OUT / "plan.json", plan)
-    for block, order in enumerate(ORDERS):
+    for block, order in enumerate(orders):
         for arm in order:
             folder = OUT / ("b" + str(block) + arm.lower() + secrets.token_hex(3))
-            detached = arm in "CD"
+            detached = arm in "CDIJ"
             print("starting", block, arm, flush=True)
-            with coordinator(folder, detached) as c:
+            with coordinator(
+                folder, detached, ttl_only=arm == "I", queued_inference=arm == "J"
+            ) as c:
                 budget = Budget(arm in "BD")
                 start = time.time() + 0.25
                 try:
@@ -324,6 +350,7 @@ def main():
                                 detached,
                                 i,
                                 start,
+                                arm == "J",
                             )
                             for i in range(len(PANEL))
                         ]

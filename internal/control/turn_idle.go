@@ -58,7 +58,43 @@ func (c *Controller) turnCandidateLocked(now time.Time) (turnCandidate, bool) {
 	}
 	// The short grace prevents an immediate re-eviction under contention.
 	oldest.reason = "pressure"
-	return oldest, pressure && now.Sub(oldest.since) >= time.Second
+	return oldest, !c.cfg.TurnTTLOnly && pressure && now.Sub(oldest.since) >= time.Second
+}
+
+// A durable capacity rejection is the earliest point at which an external
+// harness can run its first, workspace-independent model request. The tool
+// gate stays closed until Ensure has attached the original execution epoch.
+// A retry may run between model registration and collection of its receipt.
+func (c *Controller) initialInferenceLocked(s *Session, claim *ModelRequest) bool {
+	if !c.cfg.InitialQueuedInference || s.Mode != "external" || s.Epoch != 1 ||
+		s.Gate != "CLOSED" || s.NextReceipt != 0 || s.ActiveTools != 0 || s.ToolRecovery != nil {
+		return false
+	}
+	d := s.Admissions["initial"]
+	if d == nil || d.Kind != "initial_admission" || d.Epoch != s.Epoch ||
+		d.TenantID != s.TenantID || d.SessionID != s.SessionID || d.ReadyAt != nil {
+		return false
+	}
+	waiting := s.State == "WAITING_CAPACITY" && d.Status == "WAITING_CAPACITY" && !d.WaitingSince.IsZero()
+	retrying := s.State == "CREATING" && d.Status == "ATTEMPTING" && d.AttemptCount > 1
+	if !waiting && !retrying {
+		return false
+	}
+	// A rejected Create can have no Actor yet. A rejected Resume must
+	// still point to the same verified, unassigned initial Actor.
+	if d.InitialActor == nil {
+		if s.ActorUID != "" || s.Actor.UID != "" {
+			return false
+		}
+	} else if s.ActorUID != s.Actor.UID || !initialActorMatches(s, *d.InitialActor) || d.InitialActor.AssignedWorker != "" {
+		return false
+	}
+	for _, r := range c.state.Requests {
+		if r.TenantID == s.TenantID && r.SessionID == s.SessionID && r != claim {
+			return false
+		}
+	}
+	return true
 }
 
 // One eviction in flight per controller. The existing lifecycle transaction

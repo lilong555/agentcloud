@@ -96,15 +96,86 @@ func TestPressureLRUAndReturningUserFence(t *testing.T) {
 	w.State = "WAITING_CAPACITY"
 	w.Admissions["initial"].Status = "WAITING_CAPACITY"
 	choice, ok := c.turnCandidateLocked(now)
+	c.cfg.TurnTTLOnly = true
+	_, pressureOnly := c.turnCandidateLocked(now)
+	expired, byTTL := c.turnCandidateLocked(now.Add(30 * time.Second))
+	c.cfg.TurnTTLOnly = false
 	a.ActiveTools = 1
 	other, next := c.turnCandidateLocked(now)
 	a.ActiveTools = 0
 	a.IdleWindows["idle"].FinishedAt = &now
 	c.mu.Unlock()
-	if early || !ok || !next || choice.reason != "pressure" || choice.session != "first" || other.session != "second" {
+	if early || pressureOnly || !byTTL || expired.reason != "ttl" || !ok || !next || choice.reason != "pressure" || choice.session != "first" || other.session != "second" {
 		t.Fatal("unexpected LRU selection", choice, other)
 	}
 	ctx := context.WithValue(context.Background(), turnKey{}, choice)
 	_, _, err := c.Lifecycle(ctx, "tenant-a", "first", "suspend", LifecycleRequest{OperationID: "race", ExpectedEpoch: 1})
 	assertCode(t, err, "turn_changed")
+}
+
+func TestFirstModelInNativeQueue(t *testing.T) {
+	for _, rejectCreate := range []bool{false, true} {
+		cfg := testConfig(t)
+		backend, server := admissionFixture(t)
+		server.createReject = rejectCreate
+		cfg.Backend, cfg.SchedulerInterval = backend, time.Hour
+		cfg.InitialQueuedInference = true
+		c := newTestController(t, cfg)
+		ctx := context.Background()
+		s, err := c.Create(ctx, "tenant-a", CreateSession{SessionID: "q", WorkspaceID: "q", ActorName: "q"})
+		if err != nil || s.State != "WAITING_CAPACITY" {
+			t.Fatal("native capacity rejection expected", err)
+		}
+		for _, invalid := range []func(*Session){
+			func(s *Session) { s.Mode = "in-actor" },
+			func(s *Session) { s.Actor.UID = "other" },
+			func(s *Session) { s.State = "RECOVERY_REQUIRED" },
+			func(s *Session) { s.State = "CREATING"; s.Admissions["initial"].Status = "ATTEMPTING" },
+		} {
+			clone := copyValue(s)
+			invalid(clone)
+			c.lock()
+			allowed := c.initialInferenceLocked(clone, nil)
+			c.mu.Unlock()
+			if allowed {
+				t.Fatal("invalid initial admission allowed inference")
+			}
+		}
+		payload := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+		if _, err := c.Submit("tenant-a", "q", "m", payload); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool { r, _ := c.Request("tenant-a", "q", "m", 0); return r.Status == "COMPLETED" })
+		_, err = c.Request("tenant-a", "q", "m", 2)
+		assertCode(t, err, "stale_epoch")
+		receipt, err := c.Request("tenant-a", "q", "m", 1)
+		if err != nil || receipt.ClaimedEpoch != 1 {
+			t.Fatal("expected claim on original execution epoch", err)
+		}
+		dup, err := c.Submit("tenant-a", "q", "m", payload)
+		if err != nil || dup.AttemptID != receipt.AttemptID {
+			t.Fatal("replayed initial model", err)
+		}
+		_, err = c.Submit("tenant-a", "q", "m2", payload)
+		assertCode(t, err, "admission_closed")
+		_, err = c.Tool(ctx, "tenant-a", "q", ToolRequest{ID: "blocked", Kind: "file_write", Path: "f", Epoch: 1})
+		assertCode(t, err, "admission_closed")
+		server.mu.Lock()
+		server.createReject, server.capacity = false, 1
+		server.mu.Unlock()
+		c.lock()
+		c.notifyCapacityReleaseLocked(100)
+		err = c.persist()
+		c.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.wakeAdmission()
+		waitFor(t, func() bool { ready, _ := c.Get("tenant-a", "q"); return ready.State == "RUNNING" })
+		ready, _ := c.Get("tenant-a", "q")
+		if ready.Epoch != s.Epoch || ready.Gate != "OPEN" || len(ready.Tools) != 0 ||
+			(s.ActorUID != "" && ready.ActorUID != s.ActorUID) {
+			t.Fatal("invalid handoff after release")
+		}
+	}
 }

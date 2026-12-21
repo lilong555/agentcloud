@@ -127,6 +127,19 @@ def cleanup(client, temp, path):
                 fidelity=s["actual_fidelity"],
                 watermark=s["receipt_watermark"],
                 tools=len(s["tools"]),
+                tool_clock=[
+                    {
+                        k: t.get(k)
+                        for k in (
+                            "receipt_seq",
+                            "epoch",
+                            "status",
+                            "started_at",
+                            "finished_at",
+                        )
+                    }
+                    for t in s["tools"].values()
+                ],
                 admissions=[
                     {
                         k: r.get(k)
@@ -166,7 +179,7 @@ def cleanup(client, temp, path):
 
 
 @contextmanager
-def coordinator(folder, detached):
+def coordinator(folder, detached, *, ttl_only=False, queued_inference=False):
     folder.mkdir(parents=True, exist_ok=True)
     base, key = credentials()
     admin = os.environ["AGENTCLOUD_TEST_PG_ADMIN"]
@@ -215,6 +228,10 @@ def coordinator(folder, detached):
         ]
         if detached:
             cmd.append("--external-suspended-inference")
+        if ttl_only:
+            cmd.append("--turn-idle-ttl-only")
+        if queued_inference:
+            cmd.append("--external-queued-inference")
         execute(admin, "CREATE DATABASE " + db)
         process = probe = reader = None
         online = False
@@ -279,8 +296,8 @@ def wait_state(c, sid, allowed, timeout=120):
     raise TimeoutError("waiting for " + str(allowed))
 
 
-def create(c, sid):
-    c.call(
+def create(c, sid, *, queued_inference=False):
+    accepted = c.call(
         "POST",
         "/v1/sessions",
         dict(
@@ -291,6 +308,12 @@ def create(c, sid):
             profile="coding",
         ),
     )
+    if queued_inference and accepted["state"] == "WAITING_CAPACITY":
+        require(
+            accepted["gate"] == "CLOSED" and accepted["mode"] == "external",
+            "unsafe initial wait",
+        )
+        return accepted
     return wait_state(c, sid, {"RUNNING"})
 
 
@@ -312,13 +335,15 @@ def resume(c, sid, s):
     return s
 
 
-def idle(c, sid, epoch, phase):
+def idle(c, sid, epoch, phase, turn_id):
+    # Multiple short turns may run in one epoch. The last model request
+    # identifies the turn and remains stable on an HTTP retry.
     return c.call(
         "POST",
         c.path(sid) + "/idle-window",
         dict(
             expected_epoch=epoch,
-            operation_id="think-" + str(epoch),
+            operation_id="think-" + turn_id,
             phase=phase,
             ttl_ms=600000,
         ),
@@ -399,7 +424,7 @@ def smoke():
             )
         ]
         first = invoke(c, sid, epoch, sid + "-model", msgs, 48)
-        idle(c, sid, epoch, "START")
+        idle(c, sid, epoch, "START", sid + "-model")
         start = time.monotonic()
         s = wait_state(c, sid, {"SUSPENDED"}, 75)
         elapsed = time.monotonic() - start
@@ -407,7 +432,7 @@ def smoke():
             elapsed >= TTL - 0.5 and s["manifest"]["fidelity"] == "MEMORY",
             "unexpected timer or fidelity",
         )
-        idle(c, sid, epoch, "END")
+        idle(c, sid, epoch, "END", sid + "-model")
         follow = invoke(c, sid, epoch, sid + "-follow", msgs, 48)
         require(c.session(sid)["state"] == "SUSPENDED", "inference forced a resume")
         try:

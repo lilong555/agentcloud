@@ -6,7 +6,7 @@ on:
     inputs:
       stage:
         type: choice
-        options: [probe, smoke, paired]
+        options: [probe, smoke, paired, coordination]
         default: probe
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
       AGENTCLOUD_CI_WORKER_MEMORY_MIB: '1536'
       GOMAXPROCS: '2'
       GOFLAGS: '-p=2'
-      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
+      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,9 +48,9 @@ jobs:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
       - uses: astral-sh/setup-uv@v7
-        if: env.STAGE == 'paired'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination'
       - name: Validate inputs and install the locked DeerFlow adapter
-        if: env.STAGE == 'paired'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination'
         run: |
           python3 -m unittest discover -s tests/tooling -p test_online_turn.py -v
           bash adapters/deerflow/setup.sh
@@ -68,7 +68,7 @@ jobs:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -u -m bench.online.live
       - name: Replay matched user returns with shared model and execution limits
-        if: env.STAGE == 'paired'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination'
         timeout-minutes: 35
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}

@@ -1,16 +1,47 @@
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bench.online.audit import check_decisions, check_path, queue_core
 from bench.online.budget import Budget, Program
 from bench.online.corpus import PANEL, coding, timeline, request_id, TOOLS
-from bench.online.paired import BASELINE_ARM, COUNTS, ORDERS, execute_stage
+from bench.online.paired import (
+    BASELINE_ARM,
+    COUNTS,
+    ORDERS,
+    COORDINATION_ORDERS,
+    execute_stage,
+)
+from bench.online.live import idle
 from bench.online.service import counters
 
 
 class Online(unittest.TestCase):
+    def test_same_epoch_consecutive_turns(self):
+        c = Mock()
+        c.path.return_value = "/v1/sessions/s"
+        for turn_id in ("m3", "m8"):
+            for phase in ("START", "START", "END"):
+                idle(c, "s", 1, phase, turn_id)
+        ids = [call.args[2]["operation_id"] for call in c.call.call_args_list]
+        self.assertEqual(ids, ["think-m3"] * 3 + ["think-m8"] * 3)
+
+    def test_coordination_balanced_order(self):
+        for seq in (*COORDINATION_ORDERS, *zip(*COORDINATION_ORDERS, strict=True)):
+            self.assertEqual(sorted(seq), list("CIJ"))
+
+    def test_expired_demand_does_not_block_new_program(self):
+        b = Budget(False, 10000, lambda: 0.0)
+        b.programs["busy"] = Program(9000, True)
+        with patch.object(
+            b.lock, "wait", side_effect=lambda *_: setattr(b, "clock", lambda: 90.0)
+        ):
+            with self.assertRaises(TimeoutError):
+                b.acquire("expired", 5000, True)
+        self.assertNotIn("expired", b.programs)
+        self.assertEqual(b.acquire("new", 500, True), (0.0, "active"))
+
     def test_online_baseline_uses_same_block_inference_first(self):
         self.assertEqual(BASELINE_ARM, "C")
         report = json.loads(Path("docs/evidence/online-turn/results.json").read_text())

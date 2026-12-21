@@ -22,7 +22,9 @@ import (
 
 type Config struct {
 	TurnIdleTTL               time.Duration
+	TurnTTLOnly               bool
 	DetachedInference         bool
+	InitialQueuedInference    bool
 	ResearchRunID             string
 	QuiesceDrainTimeout       time.Duration
 	QuiesceCooldown           time.Duration
@@ -161,7 +163,10 @@ func New(ctx context.Context, cfg Config) (*Controller, error) {
 	if cfg.TurnIdleTTL < 0 || cfg.TurnIdleTTL >= 10*time.Minute || (cfg.TurnIdleTTL > 0 && cfg.EnableAutonomousScheduler) {
 		return nil, errors.New("turn idle TTL must be below the idle observation limit and use its own scheduler")
 	}
-	if cfg.DetachedInference && (cfg.EnableAutonomousScheduler || cfg.Signals != nil) {
+	if cfg.TurnTTLOnly && cfg.TurnIdleTTL == 0 {
+		return nil, errors.New("turn TTL only requires a positive idle timeout")
+	}
+	if (cfg.DetachedInference || cfg.InitialQueuedInference) && (cfg.EnableAutonomousScheduler || cfg.Signals != nil) {
 		return nil, errors.New("detached external inference requires an independent model endpoint")
 	}
 	if cfg.SchedulerShadow && (!cfg.EnableExperimentControls || !cfg.EnableAutonomousScheduler) {
