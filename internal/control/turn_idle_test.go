@@ -179,3 +179,98 @@ func TestFirstModelInNativeQueue(t *testing.T) {
 		}
 	}
 }
+
+func TestShortReturnRearmsSameEpochIdleTimer(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.TurnIdleTTL, cfg.SchedulerInterval = 30*time.Second, time.Hour
+	c := newTestController(t, cfg)
+	s := createTestSession(t, c, "tenant-a", "consecutive")
+	observe := func(id, phase string) *IdleWindow {
+		t.Helper()
+		w, err := c.ObserveIdle(context.Background(), s.TenantID, s.SessionID, IdleWindowRequest{
+			OperationID: id, ExpectedEpoch: s.Epoch, Phase: phase, TTLMS: 600000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	candidate := func(now time.Time) (turnCandidate, bool) {
+		c.lock()
+		defer c.mu.Unlock()
+		return c.turnCandidateLocked(now)
+	}
+	observe("think-m3", "START")
+	observe("think-m3", "END")
+	if _, err := c.Submit(s.TenantID, s.SessionID, "m8", []byte(`{"messages":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { r, _ := c.Request(s.TenantID, s.SessionID, "m8", 0); return r.Status == "COMPLETED" })
+	if _, err := c.Request(s.TenantID, s.SessionID, "m8", s.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	// Reusing the previous turn's identity retrieves its closed receipt.
+	stale := observe("think-m3", "START")
+	if _, ok := candidate(time.Now().Add(cfg.TurnIdleTTL)); ok || stale.FinishedAt == nil {
+		t.Fatal("closed window was reopened")
+	}
+	fresh := observe("think-m8", "START")
+	observe("think-m3", "END")
+	if _, ok := candidate(fresh.StartedAt.Add(cfg.TurnIdleTTL - time.Millisecond)); ok {
+		t.Fatal("new turn inherited old deadline")
+	}
+	if selected, ok := candidate(fresh.StartedAt.Add(cfg.TurnIdleTTL)); !ok || selected.window != "think-m8" {
+		t.Fatal("second idle window did not arm")
+	}
+}
+
+func TestInitialModelReceiptSurvivesAdmissionRestart(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DatabaseURL = isolatedControllerDatabase(t)
+	backend, _ := admissionFixture(t)
+	cfg.Backend, cfg.SchedulerInterval = backend, time.Hour
+	ctx := context.Background()
+	c, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if c != nil {
+			_ = c.Close()
+		}
+	}()
+	restart := func() {
+		t.Helper()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c, err = New(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := c.Create(ctx, "tenant-a", CreateSession{SessionID: "q", WorkspaceID: "q", ActorName: "q"})
+	if err != nil || s.State != "WAITING_CAPACITY" {
+		t.Fatal("expected durable capacity wait", err)
+	}
+	payload := []byte(`{"messages":[]}`)
+	_, err = c.Submit("tenant-a", "q", "prompt", payload)
+	assertCode(t, err, "admission_closed")
+	cfg.InitialQueuedInference = true
+	restart()
+	if _, err = c.Submit("tenant-a", "q", "prompt", payload); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { r, _ := c.Request("tenant-a", "q", "prompt", 0); return r.Status == "COMPLETED" })
+	before, _ := c.Request("tenant-a", "q", "prompt", 0)
+	restart()
+	after, err := c.Request("tenant-a", "q", "prompt", s.Epoch)
+	if err != nil || after.AttemptID != before.AttemptID || after.ClaimedEpoch != s.Epoch {
+		t.Fatal("lost original model result", err)
+	}
+	current, _ := c.Get("tenant-a", "q")
+	if current.ActorUID != s.ActorUID || current.Gate != "CLOSED" || current.State != "WAITING_CAPACITY" ||
+		!current.Admissions["initial"].RequestedAt.Equal(s.Admissions["initial"].RequestedAt) {
+		t.Fatal("restart changed queued actor identity or original arrival")
+	}
+}

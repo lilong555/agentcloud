@@ -11,7 +11,15 @@ from bench.analysis.resources import integrate
 from bench.online.corpus import PANEL, request_id, sha, text, timeline
 from bench.online.budget import CAPACITY
 from bench.online.live import require, save, stamp, TTL
-from bench.online.paired import BASELINE_ARM, COUNTS, LIMIT, ORDERS, p95, summarize
+from bench.online.paired import (
+    BASELINE_ARM,
+    COORDINATION_ORDERS,
+    COUNTS,
+    LIMIT,
+    ORDERS,
+    p95,
+    summarize,
+)
 from bench.online.qwen import MODEL
 
 
@@ -94,12 +102,89 @@ def check_path(t, state, arm):
         "missing continuity check",
     )
     for r in t["requests"]:
-        detached = suspended and arm in "CD" and r["turn"] == 1 and r["direct"]
+        if r["actor"] == "WAITING_CAPACITY":
+            require(
+                arm == "J" and not r["turn"] and r["direct"],
+                "unexpected queued inference",
+            )
+            continue
+        detached = suspended and arm in "CDIJ" and r["turn"] == 1 and r["direct"]
         require(
             r["actor"] == ("SUSPENDED" if detached else "RUNNING"),
             "wrong actor state at inference",
         )
     return causes[0] if causes else "resident"
+
+
+def admission_timeline(task, state, arm):
+    """Join model dispatch, placement and actual tool starts on the Runner clock."""
+    admissions = {d["kind"]: d for d in state["admissions"]}
+    initial = admissions["initial_admission"]
+    ready = stamp(initial["ready_at"])
+    origin = task["start"]
+    request = task["requests"][0]
+    early = request["actor"] == "WAITING_CAPACITY"
+    clocks = state["tool_clock"]
+    require(
+        len(clocks) == state["watermark"]
+        and sorted(c["receipt_seq"] for c in clocks) == list(range(1, len(clocks) + 1)),
+        "tool sequence gap",
+    )
+    if early:
+        require(
+            arm == "J"
+            and initial["attempt_count"] >= 2
+            and initial["capacity_wait_ms"] > 0,
+            "missing initial rejection",
+        )
+    else:
+        require(ready <= request["sent"], "dispatch before placement without opt-in")
+    first_op = min(stamp(c["started_at"]) for c in clocks)
+    require(
+        origin
+        <= stamp(initial["requested_at"])
+        <= ready
+        <= task["before_first_operation"]
+        and request["done"]
+        <= task["before_first_operation"]
+        <= first_op
+        <= request["tool_start"]
+        <= request["stage_end"]
+        <= task["turns"][0]["end"],
+        "initial tool fence",
+    )
+    for c in clocks:
+        require(
+            c["epoch"] in (1, state["epoch"]) and c["status"] == "COMPLETED",
+            "tool status or epoch",
+        )
+        admission = initial if c["epoch"] == 1 else admissions["resume_admission"]
+        start, end = stamp(c["started_at"]), stamp(c["finished_at"])
+        require(
+            stamp(admission["ready_at"]) <= start <= end <= task["completed"],
+            "tool outside active epoch",
+        )
+        if state["epoch"] == 2:
+            require(
+                (end <= task["turns"][0]["end"]) == (c["epoch"] == 1),
+                "cross-turn tool epoch",
+            )
+    return dict(
+        admission_attempts=initial["attempt_count"],
+        capacity_s=initial["capacity_wait_ms"] / 1000,
+        ready_s=ready - origin,
+        early=early,
+        dispatch_s=request["sent"] - origin,
+        first_kind=request["kind"],
+        ttft=request["ttft"],
+        done_s=request["done"] - origin,
+        inference_before_ready_s=max(0, min(ready, request["done"]) - request["sent"]),
+        first_operation_s=first_op - origin,
+        first_tool_start_s=request["tool_start"] - origin,
+        first_tool_end_s=request["stage_end"] - origin,
+        first_turn_s=task["turns"][0]["end"] - origin,
+        session_s=task["completed"] - origin,
+    )
 
 
 def check_task(t, index, attempts):
@@ -243,6 +328,9 @@ def queued_actors(folder, tasks, states):
 
 def verify(root):
     plan = read(root / "plan.json")
+    require(plan.get("study") in (None, "coordination"), "unknown study")
+    coordination = plan.get("study") == "coordination"
+    orders = COORDINATION_ORDERS if coordination else ORDERS
     probe = read(root / "preflight.json")
     require(
         probe["model"] == MODEL
@@ -251,12 +339,12 @@ def verify(root):
         "model identity or context mismatch",
     )
     require(
-        plan["panel"] == list(map(list, PANEL)) and plan["orders"] == list(ORDERS),
+        plan["panel"] == list(map(list, PANEL)) and plan["orders"] == list(orders),
         "plan mismatch",
     )
     # The archived four-arm run predates baseline selection. Preserve its plan.
-    if "baseline_arm" in plan:
-        require(plan["baseline_arm"] == BASELINE_ARM, "baseline mismatch")
+    if coordination or "baseline_arm" in plan:
+        require(plan.get("baseline_arm") == BASELINE_ARM, "baseline mismatch")
     require(
         plan["logical_capacity"] == CAPACITY
         and plan["ttl_s"] == TTL
@@ -285,8 +373,9 @@ def verify(root):
     rows = []
     returns = []
     queues = []
+    initials = []
     types = Counter()
-    schedule = [(block, arm) for block, order in enumerate(ORDERS) for arm in order]
+    schedule = [(block, arm) for block, order in enumerate(orders) for arm in order]
     for (block, arm), record in zip(schedule, read(root / "results.json"), strict=True):
         require([block, arm] == [record["block"], record["arm"]], "pair order changed")
         folder = root / record["folder"]
@@ -295,6 +384,7 @@ def verify(root):
         states = {s["session"]: s for s in read(folder / "sessions.json")}
         events = read(folder / "decisions.json")
         check_decisions(events, tasks, arm)
+        batch = []
         for i, t in enumerate(tasks):
             require(
                 t["session"] == f"{folder.name}-s{i}"
@@ -303,6 +393,16 @@ def verify(root):
             )
             check_task(t, i, attempts)
             cause = check_path(t, states[t["session"]], arm)
+            if coordination:
+                require(arm != "I" or cause != "pressure", "TTL control used pressure")
+                batch.append(
+                    dict(
+                        block=block,
+                        arm=arm,
+                        index=i,
+                        **admission_timeline(t, states[t["session"]], arm),
+                    )
+                )
             r = next(r for r in t["requests"] if r["turn"] and r["direct"])
             returns.append(
                 dict(
@@ -385,8 +485,19 @@ def verify(root):
                 resume_s=sum(t.get("resume_s", 0) for t in tasks),
             )
         )
+        if coordination:
+            initials.extend(batch)
+            rows[-1].update(
+                initial_tool95=max(v["first_tool_end_s"] for v in batch),
+                initial_turn95=max(v["first_turn_s"] for v in batch),
+                initial_ready95=max(v["ready_s"] for v in batch),
+                initial_early=sum(v["early"] for v in batch),
+                initial_done_before_ready=sum(
+                    v["done_s"] < v["ready_s"] for v in batch
+                ),
+            )
     groups = {}
-    for arm in "ABCD":
+    for arm in "ICJ" if coordination else "ABCD":
         selection = [r for r in rows if r["arm"] == arm]
         groups[arm] = {
             k: mean(s[k] for s in selection)
@@ -396,7 +507,13 @@ def verify(root):
     pairs = {}
     contrasts = [arm + BASELINE_ARM for arm in groups if arm != BASELINE_ARM]
     # Retain the original factorial contrasts for the published study.
-    for alt, base in contrasts + ["BA", "CA", "DB", "DA"]:
+    secondary = ["CI", "JI"] if coordination else ["BA", "CA", "DB", "DA"]
+    extra_metrics = (
+        ("initial95", "initial_tool95", "initial_turn95", "initial_ready95")
+        if coordination
+        else ()
+    )
+    for alt, base in contrasts + secondary:
         base_trials = [r for r in rows if r["arm"] == base]
         paired = list(
             zip((r for r in rows if r["arm"] == alt), base_trials, strict=True)
@@ -414,10 +531,12 @@ def verify(root):
                 "tasks_per_hour",
                 "actor_gb_s_per_session",
                 "return_to_first_tool_end50",
+                *extra_metrics,
             )
         }
     return dict(
         plan=plan,
+        **({"initials": initials} if coordination else {}),
         baseline_arm=BASELINE_ARM,
         preflight=probe,
         smoke=smoke,

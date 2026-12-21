@@ -20,20 +20,40 @@ def load(archive, suffix):
     return json.loads(blob)
 
 
-def select(archive):
+def development_gaps(archive):
     sessions = load(archive, "")
     tags = load(archive, ".tags")
-    rows = []
     for i, (session, tag) in enumerate(zip(sessions, tags, strict=True)):
         if tag["id"] != session["id"]:
             raise ValueError("mismatched sources")
-        for j in tag["direct"][1:4]:
-            gap = session["calls"][j - 1]["gap_ns"]
+        yield i, [(j, session["calls"][j - 1]["gap_ns"]) for j in tag["direct"][1:]]
+
+
+def select(archive):
+    rows = []
+    for i, gaps in development_gaps(archive):
+        for j, gap in gaps[:3]:
             if 35_000_000_000 <= gap <= 40_000_000_000:
                 rows.append([i, j, gap])
                 break
     return rows[:3]
 
 
+def short_returns(archive):
+    # Request gaps are a screening proxy. Actual epoch boundaries require live receipts.
+    gaps = [row for _, row in development_gaps(archive)]
+    counts = [
+        sum(0 < x < 30_000_000_000 <= y for (_, x), (_, y) in zip(row, row[1:]))
+        for row in gaps
+    ]
+    return dict(
+        sessions=len(gaps),
+        transitions=sum(max(0, len(row) - 1) for row in gaps),
+        short_then_long=sum(counts),
+        sessions_with_pattern=sum(n > 0 for n in counts),
+    )
+
+
 if __name__ == "__main__":
-    print(json.dumps(select(Path(sys.argv[1]))))
+    operation = short_returns if sys.argv[2:] == ["--short-returns"] else select
+    print(json.dumps(operation(Path(sys.argv[1]))))

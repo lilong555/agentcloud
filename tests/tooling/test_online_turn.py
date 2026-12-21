@@ -3,7 +3,12 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from bench.online.audit import check_decisions, check_path, queue_core
+from bench.online.audit import (
+    admission_timeline,
+    check_decisions,
+    check_path,
+    queue_core,
+)
 from bench.online.budget import Budget, Program
 from bench.online.corpus import PANEL, coding, timeline, request_id, TOOLS
 from bench.online.paired import (
@@ -18,6 +23,48 @@ from bench.online.service import counters
 
 
 class Online(unittest.TestCase):
+    def test_queued_inference_never_grants_early_file_access(self):
+        demand = dict(
+            kind="initial_admission",
+            attempt_count=2,
+            capacity_wait_ms=2000,
+            requested_at="1970-01-01T00:00:01Z",
+            ready_at="1970-01-01T00:00:05Z",
+        )
+        tool = dict(
+            epoch=1,
+            receipt_seq=1,
+            status="COMPLETED",
+            started_at="1970-01-01T00:00:06Z",
+            finished_at="1970-01-01T00:00:07Z",
+        )
+        task = dict(
+            start=1,
+            before_first_operation=5.5,
+            completed=10,
+            turns=[dict(end=9)],
+            requests=[
+                dict(
+                    actor="WAITING_CAPACITY",
+                    sent=2,
+                    done=4,
+                    kind="content",
+                    ttft=2,
+                    tool_start=7.5,
+                    stage_end=8,
+                )
+            ],
+        )
+        state = dict(epoch=1, watermark=1, admissions=[demand], tool_clock=[tool])
+        row = admission_timeline(task, state, "J")
+        self.assertEqual(row["inference_before_ready_s"], 2)
+        with self.assertRaisesRegex(RuntimeError, "rejection"):
+            admission_timeline(task, state, "C")
+        with self.assertRaisesRegex(RuntimeError, "tool fence"):
+            admission_timeline(dict(task, before_first_operation=4), state, "J")
+        with self.assertRaisesRegex(RuntimeError, "sequence gap"):
+            admission_timeline(task, dict(state, tool_clock=[tool, tool]), "J")
+
     def test_same_epoch_consecutive_turns(self):
         c = Mock()
         c.path.return_value = "/v1/sessions/s"

@@ -1,4 +1,4 @@
-"""Draw every return latency on its own row from the audited public summary."""
+"""Render the audited turn study or the matched initial admission timelines."""
 
 import argparse
 import json
@@ -75,9 +75,90 @@ def figure(rows):
     return "\n".join(svg + ["</g></svg>\n"])
 
 
+def coordination_figure(report):
+    """Fixed panel position prevents choosing different sessions for each metric."""
+    data = {(r["arm"], r["block"]): r for r in report["initials"] if r["index"] == 2}
+    if set(data) != {(a, b) for a in "ICJ" for b in range(3)}:
+        raise ValueError("incomplete third-session panel")
+    limit = 10 * math.ceil(max(r["first_turn_s"] for r in data.values()) / 10)
+    colors = ["#88B6DB", "#D46A21", "#00796F", "#253D58"]
+    svg = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="615" viewBox="0 0 1200 615">',
+        "<title>三种调度方式下第三条会话的首轮时间线</title>",
+        '<rect width="1200" height="615" fill="#fff"/>',
+        '<g font-family="Noto Sans CJK SC, Microsoft YaHei, sans-serif" fill="#162E43">',
+    ]
+
+    def text(x, y, title, size=16, weight=400, color="#162E43", anchor="start"):
+        svg.append(
+            f'<text x="{x:g}" y="{y}" font-size="{size}" text-anchor="{anchor}" '
+            f'font-weight="{weight}" fill="{color}">{title}</text>'
+        )
+
+    def x(t):
+        return 205 + 675 * t / limit
+
+    text(24, 40, "沙箱就绪与模型首响应的先后顺序", 26, 700)
+    text(
+        24,
+        73,
+        "每批第三条会话，按计划到达时刻对齐。用时均为秒，数据来自同一台 Runner。",
+    )
+    for j, title in enumerate(
+        ["到达至沙箱就绪", "模型首片段", "首批工具完成", "首轮结束"]
+    ):
+        px = 26 + j * 211
+        svg.append(
+            f'<rect x="{px}" y="97" width="14" height="14" rx="{7 if j else 2}" fill="{colors[j]}"/>'
+        )
+        text(px + 23, 110, title)
+    for a, name in enumerate(["独立 TTL", "压力回收", "压力回收＋推理前移"]):
+        top = 153 + a * 135
+        svg.append(
+            f'<rect x="18" y="{top}" width="1164" height="126" rx="7" fill="#F1F5F9"/>'
+        )
+        text(32, top + 59, "ICJ"[a], 24, 700)
+        text(32, top + 85, name, 14)
+    for sec in range(0, limit + 1, 10):
+        svg.append(f'<path d="M{x(sec):.2f} 153v396" stroke="#CBD8E2"/>')
+        text(x(sec), 143, str(sec), 14, anchor="middle")
+    for j, title in enumerate(["首片段", "工具完成", "首轮结束"]):
+        text(962 + 97 * j, 143, title, 15, 700, colors[j + 1], "end")
+    for a, arm in enumerate("ICJ"):
+        for b in range(3):
+            v = data[arm, b]
+            y = 178 + a * 135 + b * 38
+            text(183, y + 5, str(b + 1), 14, anchor="middle")
+            svg.append(
+                f'<rect x="205" y="{y - 5}" width="{x(v["ready_s"]) - 205:.2f}" height="10" rx="3" fill="{colors[0]}"/>'
+            )
+            svg.append(
+                f'<path d="M{x(v["ready_s"]):.2f} {y}H{x(v["first_turn_s"]):.2f}" stroke="#97ACBB"/>'
+            )
+            for j, key in enumerate(["ttft", "first_tool_end_s", "first_turn_s"]):
+                svg.append(
+                    f'<circle cx="{x(v[key]):.2f}" cy="{y}" r="6" fill="{colors[j + 1]}" stroke="#fff"/>'
+                )
+                text(
+                    962 + j * 97, y + 5, f"{v[key]:.2f}", 16, 600, colors[j + 1], "end"
+                )
+    text(
+        24,
+        586,
+        "每组三行依次为三次配对。蓝条包括排队、创建与接入。工具完成时间包含工作集准备和文件核验。",
+        15,
+    )
+    return "\n".join(svg + ["</g></svg>\n"])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    args.out.write_text(figure(json.loads(args.report.read_text())["returns"]))
+    report = json.loads(args.report.read_text())
+    args.out.write_text(
+        coordination_figure(report)
+        if report["plan"].get("study") == "coordination"
+        else figure(report["returns"])
+    )
