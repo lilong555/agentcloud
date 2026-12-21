@@ -1,5 +1,7 @@
 # AgentCloud
 
+[七种在线负载实测](docs/ONLINE_WORKLOADS.md)覆盖 114 条双轮会话、345 次真实 Qwen4 请求和 85 次 MEMORY 恢复。四会话长回访下，压力回收较独立 TTL 使吞吐提高 22.1%，Actor 预留成本降低 28.4%。短回访下，提前回收会把等待转移给很快返回的用户。[逐场景对照图](docs/evidence/online-turn/varied-50848033268/comparison.svg)
+
 [推理与沙箱联合调度对照](docs/ONLINE_COORDINATION.md)在真实 Qwen4 与 gVisor MEMORY 上执行 9 批、315 次推理。三会话竞争两槽位时，相对独立 TTL，按准入压力回收空闲沙箱使双轮任务吞吐提高 10.3%。在相同压力回收下，首次推理与沙箱排队重叠使每批最慢首轮完成时间的均值从 33.05 秒降至 30.56 秒，任务吞吐均值下降 3.9%。[实机时间线](docs/evidence/online-turn/coordination-50837754768/initial.svg)
 
 [在线用户回访与沙箱恢复实验](docs/ONLINE_TURNS.md)以 **C 组（指数衰减、回访先推理、工具按需恢复）** 为主基线。外置 Harness 完成 280 次 Ascend Qwen4 推理和 24 次 gVisor MEMORY 回访恢复。三会话竞争两槽位时，C 组较先恢复的 A 组更早获得工具参数，A 组的双轮任务吞吐最高。[逐次回访对照图](docs/evidence/online-turn/returns.svg)

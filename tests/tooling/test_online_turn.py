@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 import unittest
@@ -22,9 +23,66 @@ from bench.online.live import idle
 from bench.online.service import counters
 from bench.online import workloads
 from bench.online.actor_check import function_tree
+from bench.online.varied_report import figure
 
 
 class Online(unittest.TestCase):
+    def test_varied_evidence_conservation_and_pass_rates(self):
+        root = Path("docs/evidence/online-turn/varied-50848033268")
+        report = json.loads((root / "summary.json").read_text())
+        self.assertEqual(report["plan"]["profiles"], workloads.CASES)
+        with (root / "trials.csv").open() as f:
+            trials = list(csv.DictReader(f))
+        with (root / "answers.csv").open() as f:
+            answers = list(csv.DictReader(f))
+        with (root / "sessions.csv").open() as f:
+            sessions = list(csv.DictReader(f))
+        expected = [
+            (name, str(b), a)
+            for name, case in workloads.CASES.items()
+            for b, order in enumerate(case["orders"])
+            for a in order
+        ]
+
+        def identity(row):
+            return (row["profile"], row["block"], row["arm"])
+
+        self.assertEqual([identity(t) for t in trials], expected)
+        self.assertEqual(
+            sum(int(t["models"]) for t in trials), report["totals"]["models"]
+        )
+        for trial in trials:
+            subset = [s for s in sessions if identity(s) == identity(trial)]
+            self.assertEqual(len(subset), int(trial["users"]))
+            self.assertAlmostEqual(
+                max(float(s["first_turn_s"]) for s in subset),
+                float(trial["initial_turn95"]),
+            )
+            records = [r for r in answers if identity(r) == identity(trial)]
+            if workloads.CASES[trial["profile"]]["kind"] == "humaneval":
+                self.assertEqual(len(records), 2 * len(subset))
+                self.assertEqual(
+                    sum(r["outcome"] == "passed" for r in records),
+                    int(trial["checks_passed"]),
+                )
+                passed = sum(
+                    all(
+                        r["outcome"] == "passed"
+                        for r in records
+                        if r["index"] == s["index"]
+                    )
+                    for s in subset
+                )
+                self.assertAlmostEqual(
+                    passed * 3600 / float(trial["elapsed"]),
+                    float(trial["both_passed_per_hour"]),
+                )
+            else:
+                self.assertEqual(records, [])
+        self.assertEqual(
+            figure(report["groups"]), (root / "comparison.svg").read_text()
+        )
+
     def test_varied_experiment_panel(self):
         cases = workloads.CASES
         self.assertEqual({len(p["panel"]) for p in cases.values()}, {2, 4, 6})

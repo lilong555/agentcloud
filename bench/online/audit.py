@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import mean, median
 
 from bench.analysis.resources import integrate
-from bench.online.corpus import PANEL, request_id, sha, text, timeline
+from bench.online import workloads
+from bench.online.corpus import PANEL, sha, text
 from bench.online.budget import CAPACITY
 from bench.online.live import require, save, stamp, TTL
 from bench.online.paired import (
@@ -187,8 +188,12 @@ def admission_timeline(task, state, arm):
     )
 
 
-def check_task(t, index, attempts):
-    source, row, call, gap = PANEL[index]
+def check_task(t, index, attempts, profile=None):
+    source, row, call, gap = (profile["panel"] if profile else PANEL)[index]
+    counts = workloads.COUNTS if profile else COUNTS
+    limit = profile["limit"] if profile else LIMIT
+    if profile:
+        require(t["memory_mib"] == profile["memory_mib"], "wrong working set")
     require(
         (t["source"], t["timing_row"], t["trigger_index"], t["gap_ns"])
         == (source, row, call, gap),
@@ -214,11 +219,18 @@ def check_task(t, index, attempts):
     )
     previous = t["start"]
     for request, (turn, step, msgs, tools) in zip(
-        t["requests"], timeline(source), strict=True
+        t["requests"], workloads.sequence(source), strict=True
     ):
-        digest = request_id(msgs)
+        digest = workloads.digest(source, msgs)
+        if source.startswith("he-"):
+            require(
+                request["problem"] == workloads.question(source, turn)["task_id"]
+                and request["outcome"] in {"passed", "invalid", "wrong", "timeout"}
+                and len(request["answer_sha256"]) == 64,
+                "invalid answer record",
+            )
         require(
-            request["digest"] == digest and request["prompt"] == COUNTS[digest],
+            request["digest"] == digest and request["prompt"] == counts[digest],
             "prompt mismatch",
         )
         require(
@@ -250,7 +262,7 @@ def check_task(t, index, attempts):
             "TTFT endpoints",
         )
         require(
-            0 < request["output"] <= LIMIT
+            0 < request["output"] <= limit
             and request["attempt"]
             and request["attempt"] not in attempts,
             "invalid physical attempt",
@@ -328,30 +340,45 @@ def queued_actors(folder, tasks, states):
 
 def verify(root):
     plan = read(root / "plan.json")
-    require(plan.get("study") in (None, "coordination"), "unknown study")
-    coordination = plan.get("study") == "coordination"
+    require(plan.get("study") in (None, "coordination", "varied"), "unknown study")
+    varied = plan.get("study") == "varied"
+    coordination = plan.get("study") in ("coordination", "varied")
     orders = COORDINATION_ORDERS if coordination else ORDERS
+    profiles = (
+        workloads.CASES
+        if varied
+        else {None: dict(panel=PANEL, orders=orders, step_ms=50, limit=LIMIT)}
+    )
+    counts = workloads.COUNTS if varied else COUNTS
     probe = read(root / "preflight.json")
     require(
         probe["model"] == MODEL
         and probe["done"]
-        and probe["context"] >= max(COUNTS.values()) + LIMIT,
+        and probe["context"]
+        >= max(counts.values()) + max(p["limit"] for p in profiles.values()),
         "model identity or context mismatch",
     )
-    require(
-        plan["panel"] == list(map(list, PANEL)) and plan["orders"] == list(orders),
-        "plan mismatch",
-    )
+    if varied:
+        require(
+            plan["profiles"] == profiles
+            and plan["source_sha256"] == workloads.HUMAN_SHA,
+            "profile mismatch",
+        )
+    else:
+        require(
+            plan["panel"] == list(map(list, PANEL))
+            and plan["orders"] == list(orders)
+            and plan["max_tokens"] == LIMIT,
+            "plan mismatch",
+        )
     # The archived four-arm run predates baseline selection. Preserve its plan.
     if coordination or "baseline_arm" in plan:
         require(plan.get("baseline_arm") == BASELINE_ARM, "baseline mismatch")
     require(
-        plan["logical_capacity"] == CAPACITY
-        and plan["ttl_s"] == TTL
-        and plan["max_tokens"] == LIMIT,
+        plan["logical_capacity"] == CAPACITY and plan["ttl_s"] == TTL,
         "limits changed",
     )
-    require(plan["counts"] == sha(text(COUNTS).encode()), "token manifest changed")
+    require(plan["counts"] == sha(text(counts).encode()), "token manifest changed")
     cleanup = read(root / "runner-cleanup.json")
     require(
         cleanup["github_run_id"] == plan["run"]
@@ -375,12 +402,27 @@ def verify(root):
     queues = []
     initials = []
     types = Counter()
-    schedule = [(block, arm) for block, order in enumerate(orders) for arm in order]
-    for (block, arm), record in zip(schedule, read(root / "results.json"), strict=True):
-        require([block, arm] == [record["block"], record["arm"]], "pair order changed")
+    schedule = [
+        (name, block, arm)
+        for name, config in profiles.items()
+        for block, order in enumerate(config["orders"])
+        for arm in order
+    ]
+    for (name, block, arm), record in zip(
+        schedule, read(root / "results.json"), strict=True
+    ):
+        require(
+            [name, block, arm]
+            == [record.get("profile"), record["block"], record["arm"]],
+            "pair order changed",
+        )
+        require("failed" not in record, "incomplete trial " + record["folder"])
+        config = profiles[name]
+        panel = config["panel"]
+        tag = {"profile": name} if varied else {}
         folder = root / record["folder"]
         require(folder.resolve().parent == root.resolve(), "invalid artifact path")
-        tasks = [read(folder / f"{folder.name}-s{i}.json") for i in range(len(PANEL))]
+        tasks = [read(folder / f"{folder.name}-s{i}.json") for i in range(len(panel))]
         states = {s["session"]: s for s in read(folder / "sessions.json")}
         events = read(folder / "decisions.json")
         check_decisions(events, tasks, arm)
@@ -388,24 +430,41 @@ def verify(root):
         for i, t in enumerate(tasks):
             require(
                 t["session"] == f"{folder.name}-s{i}"
-                and abs(t["start"] - tasks[0]["start"] - i * 0.05) < 1e-5,
+                and abs(t["start"] - tasks[0]["start"] - i * config["step_ms"] / 1000)
+                < 1e-5,
                 "changed session identity or arrival offset",
             )
-            check_task(t, i, attempts)
+            check_task(t, i, attempts, config if varied else None)
             cause = check_path(t, states[t["session"]], arm)
             if coordination:
                 require(arm != "I" or cause != "pressure", "TTL control used pressure")
                 batch.append(
                     dict(
+                        **tag,
                         block=block,
                         arm=arm,
                         index=i,
                         **admission_timeline(t, states[t["session"]], arm),
                     )
                 )
+                if config.get("kind") == "humaneval":
+                    batch[-1]["answers"] = [
+                        {
+                            k: r[k]
+                            for k in (
+                                "problem",
+                                "answer_sha256",
+                                "outcome",
+                                "output",
+                                "finish",
+                            )
+                        }
+                        for r in t["requests"]
+                    ]
             r = next(r for r in t["requests"] if r["turn"] and r["direct"])
             returns.append(
                 dict(
+                    **tag,
                     arm=arm,
                     block=block,
                     index=i,
@@ -428,9 +487,21 @@ def verify(root):
                 )
             )
         deleted += check_teardown(folder)
-        computed = summarize(folder, tasks)
+        computed = summarize(folder, tasks, panel)
+        if config.get("kind") == "humaneval":
+            passed = [
+                sum(r["outcome"] == "passed" for r in t["requests"]) for t in tasks
+            ]
+            computed.update(checks_passed=sum(passed), both_passed=passed.count(2))
         for k, v in computed.items():
-            require(math.isclose(v, record[k], abs_tol=1.0e-8), "stale metric " + k)
+            require(
+                (
+                    record[k] is None
+                    if v is None
+                    else math.isclose(v, record[k], abs_tol=1.0e-8)
+                ),
+                "stale metric " + k,
+            )
         requests = [r for t in tasks for r in t["requests"]]
         types.update(
             (
@@ -442,9 +513,10 @@ def verify(root):
         demand = [d for s in states.values() for d in s["admissions"]]
         loans = [e for e in events if e["event"] == "loan"]
         stalls = queued_actors(folder, tasks, states)
-        queues.extend(dict(block=block, arm=arm, **s) for s in stalls)
+        queues.extend(dict(**tag, block=block, arm=arm, **s) for s in stalls)
         rows.append(
             dict(
+                **tag,
                 block=block,
                 arm=arm,
                 **computed,
@@ -496,44 +568,18 @@ def verify(root):
                     v["done_s"] < v["ready_s"] for v in batch
                 ),
             )
-    groups = {}
-    for arm in "ICJ" if coordination else "ABCD":
-        selection = [r for r in rows if r["arm"] == arm]
-        groups[arm] = {
-            k: mean(s[k] for s in selection)
-            for k in selection[0]
-            if k not in ("block", "arm")
-        }
-    pairs = {}
-    contrasts = [arm + BASELINE_ARM for arm in groups if arm != BASELINE_ARM]
-    # Retain the original factorial contrasts for the published study.
-    secondary = ["CI", "JI"] if coordination else ["BA", "CA", "DB", "DA"]
-    extra_metrics = (
-        ("initial95", "initial_tool95", "initial_turn95", "initial_ready95")
-        if coordination
-        else ()
-    )
-    for alt, base in contrasts + secondary:
-        base_trials = [r for r in rows if r["arm"] == base]
-        paired = list(
-            zip((r for r in rows if r["arm"] == alt), base_trials, strict=True)
+    comparisons = {
+        name: compare([r for r in rows if r.get("profile") == name], coordination)
+        for name in profiles
+    }
+    groups, pairs = (
+        (
+            {k: v[0] for k, v in comparisons.items()},
+            {k: v[1] for k, v in comparisons.items()},
         )
-        pairs[alt + "_vs_" + base] = {
-            k: [100 * (a[k] / b[k] - 1) for a, b in paired]
-            for k in (
-                "user95",
-                "return95",
-                "return50",
-                "return_turn95",
-                "auto95",
-                "turn95",
-                "session95",
-                "tasks_per_hour",
-                "actor_gb_s_per_session",
-                "return_to_first_tool_end50",
-                *extra_metrics,
-            )
-        }
+        if varied
+        else comparisons[None]
+    )
     return dict(
         plan=plan,
         **({"initials": initials} if coordination else {}),
@@ -552,6 +598,48 @@ def verify(root):
         changes_pct_per_block=pairs,
         trials=rows,
     )
+
+
+def compare(rows, coordination):
+    groups = {}
+    for arm in "ICJ" if coordination else "ABCD":
+        selection = [r for r in rows if r["arm"] == arm]
+        groups[arm] = {
+            k: (None if selection[0][k] is None else mean(s[k] for s in selection))
+            for k in selection[0]
+            if k not in ("block", "arm", "profile")
+        }
+    pairs = {}
+    contrasts = [arm + BASELINE_ARM for arm in groups if arm != BASELINE_ARM]
+    # Retain the original factorial contrasts for the published study.
+    secondary = ["CI", "JI"] if coordination else ["BA", "CA", "DB", "DA"]
+    extra_metrics = (
+        ("initial95", "initial_tool95", "initial_turn95", "initial_ready95")
+        if coordination
+        else ()
+    )
+    for alt, base in contrasts + secondary:
+        base_trials = [r for r in rows if r["arm"] == base]
+        paired = list(
+            zip((r for r in rows if r["arm"] == alt), base_trials, strict=True)
+        )
+        pairs[alt + "_vs_" + base] = {
+            k: [100 * (a[k] / b[k] - 1) if b[k] else None for a, b in paired]
+            for k in (
+                "user95",
+                "return95",
+                "return50",
+                "return_turn95",
+                "auto95",
+                "turn95",
+                "session95",
+                "tasks_per_hour",
+                "actor_gb_s_per_session",
+                "return_to_first_tool_end50",
+                *extra_metrics,
+            )
+        }
+    return groups, pairs
 
 
 if __name__ == "__main__":

@@ -78,6 +78,7 @@ def summarize_service(root, path):
         end = max(t["closed"] for t in tasks)
         result.append(
             dict(
+                **({"profile": trial["profile"]} if "profile" in trial else {}),
                 block=trial["block"],
                 arm=trial["arm"],
                 **counters(data, start, end, trial),

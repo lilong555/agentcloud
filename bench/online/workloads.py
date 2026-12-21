@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import json
+import math
 from pathlib import Path
 from functools import lru_cache
 import urllib.request
@@ -134,6 +135,40 @@ def check_gaps(archive):
     print(f"TraceLab timing verified across {len(CASES)} profiles")
 
 
+def context_audit(archive):
+    from bench.online.timings import load
+
+    rows = load(archive, "")
+    lengths = sorted(c["prompt"] for r in rows for c in r["calls"])
+    actual = generate_inputs()
+    return dict(
+        tracelab_source_prompt=dict(
+            sessions=len(rows),
+            calls=len(lengths),
+            quantiles={
+                str(q): lengths[math.ceil(q * len(lengths) / 100) - 1]
+                for q in (50, 90, 95, 99, 100)
+            },
+            calls_over={
+                str(n): sum(x > n for x in lengths)
+                for n in (32768, 65536, 131072, 262144, 524288, 1048576)
+            },
+        ),
+        qwen_template_inputs={
+            name: dict(
+                distinct=len(keys),
+                minimum=min(COUNTS[k] for k in keys),
+                maximum=max(COUNTS[k] for k in keys),
+                max_output=limit,
+            )
+            for name, limit, keys in [
+                ("humaneval", 384, [k for k, v in actual.items() if "tools" not in v]),
+                ("recorded", 64, [k for k, v in actual.items() if "tools" in v]),
+            ]
+        },
+    )
+
+
 if __name__ == "__main__":
     import sys
 
@@ -148,6 +183,8 @@ if __name__ == "__main__":
         if generate_inputs().keys() != COUNTS.keys():
             raise ValueError("prompt inventory mismatch")
         print(f"Verified {len(problems())} tasks and {len(COUNTS)} distinct prompts")
+    elif sys.argv[1:2] == ["--contexts"]:
+        print(json.dumps(context_audit(Path(sys.argv[2])), indent=2))
     elif len(sys.argv) > 1:
         check_gaps(Path(sys.argv[1]))
     else:

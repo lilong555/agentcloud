@@ -1,5 +1,7 @@
 # 在线 Agent 的沙箱准入与推理协同
 
+[七种负载的扩展实测](ONLINE_WORKLOADS.md)覆盖短回访、长回访、错峰、不同工作集与 2 至 6 个会话，并单独核验真实模型输出的执行正确率。
+
 **同一台 Runner、三个会话竞争两个沙箱槽位时，压力回收稳定提高了任务吞吐，首次推理前移进一步缩短了首轮响应。** 保留 C 作为在线主基线。对于首请求可完全由外置 Harness 提供、且优先考虑首轮延迟的场景，J 提供可选的并行路径。
 
 [实机运行 50837754768](https://github.com/lilong555/agentcloud/actions/runs/50837754768) · [执行代码 8b4b8db](https://github.com/lilong555/agentcloud/commit/8b4b8db) · [配对与逐会话数据](evidence/online-turn/coordination-50837754768/results.json) · [vLLM 计数](evidence/online-turn/coordination-50837754768/service.json) · [归档校验清单](evidence/online-turn/coordination-50837754768/SHA256SUMS)
