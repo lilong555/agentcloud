@@ -11,7 +11,7 @@ from bench.analysis.resources import integrate
 from bench.online.corpus import PANEL, request_id, sha, text, timeline
 from bench.online.budget import CAPACITY
 from bench.online.live import require, save, stamp, TTL
-from bench.online.paired import COUNTS, LIMIT, ORDERS, p95, summarize
+from bench.online.paired import BASELINE_ARM, COUNTS, LIMIT, ORDERS, p95, summarize
 from bench.online.qwen import MODEL
 
 
@@ -254,6 +254,9 @@ def verify(root):
         plan["panel"] == list(map(list, PANEL)) and plan["orders"] == list(ORDERS),
         "plan mismatch",
     )
+    # The archived four-arm run predates baseline selection. Preserve its plan.
+    if "baseline_arm" in plan:
+        require(plan["baseline_arm"] == BASELINE_ARM, "baseline mismatch")
     require(
         plan["logical_capacity"] == CAPACITY
         and plan["ttl_s"] == TTL
@@ -391,7 +394,9 @@ def verify(root):
             if k not in ("block", "arm")
         }
     pairs = {}
-    for alt, base in ("BA", "CA", "DB", "DC", "DA"):
+    contrasts = [arm + BASELINE_ARM for arm in groups if arm != BASELINE_ARM]
+    # Retain the original factorial contrasts for the published study.
+    for alt, base in contrasts + ["BA", "CA", "DB", "DA"]:
         base_trials = [r for r in rows if r["arm"] == base]
         paired = list(
             zip((r for r in rows if r["arm"] == alt), base_trials, strict=True)
@@ -413,6 +418,7 @@ def verify(root):
         }
     return dict(
         plan=plan,
+        baseline_arm=BASELINE_ARM,
         preflight=probe,
         smoke=smoke,
         runner_cleanup=cleanup,
@@ -437,3 +443,4 @@ if __name__ == "__main__":
     report = verify(args.artifact)
     save(args.out, report)
     print(f"Verified {report['attempts']} requests in {len(report['trials'])} trials")
+    print(f"Online baseline: {BASELINE_ARM} (exponential decay, inference first)")

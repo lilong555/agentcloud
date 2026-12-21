@@ -1,14 +1,34 @@
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from bench.online.audit import check_decisions, check_path, queue_core
 from bench.online.budget import Budget, Program
 from bench.online.corpus import PANEL, coding, timeline, request_id, TOOLS
-from bench.online.paired import COUNTS, ORDERS, execute_stage
+from bench.online.paired import BASELINE_ARM, COUNTS, ORDERS, execute_stage
 from bench.online.service import counters
 
 
 class Online(unittest.TestCase):
+    def test_online_baseline_uses_same_block_inference_first(self):
+        self.assertEqual(BASELINE_ARM, "C")
+        report = json.loads(Path("docs/evidence/online-turn/results.json").read_text())
+        self.assertEqual(report["baseline_arm"], BASELINE_ARM)
+        for block, order in enumerate(ORDERS):
+            trials = {t["arm"]: t for t in report["trials"] if t["block"] == block}
+            base = trials[BASELINE_ARM]
+            self.assertGreater(base["detached_calls"], 0)
+            self.assertEqual(base["detached_calls"], base["resumes"])
+            for arm in order:
+                if arm == BASELINE_ARM:
+                    continue
+                changes = report["changes_pct_per_block"][arm + "_vs_C"]
+                for key in ("return50", "tasks_per_hour", "actor_gb_s_per_session"):
+                    self.assertAlmostEqual(
+                        changes[key][block], 100 * (trials[arm][key] / base[key] - 1)
+                    )
+
     def test_queue_core_excludes_dispatch_uncertainty(self):
         # A six-second wait within a ten-second span covers only [4, 6] for sure.
         r = dict(arrived=0, sent=10, queue_s=6)

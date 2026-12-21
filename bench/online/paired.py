@@ -29,6 +29,7 @@ from runtime.client import Client
 COUNTS = json.loads(Path(__file__).with_name("counts.json").read_text())
 LIMIT = 64
 ORDERS = ("ABDC", "CDBA")
+BASELINE_ARM = "C"  # Exponential ACTING decay, inference before sandbox restore.
 
 
 def tool(box, item):
@@ -295,6 +296,7 @@ def main():
         revision=os.environ["GITHUB_SHA"],
         run=os.environ["GITHUB_RUN_ID"],
         orders=ORDERS,
+        baseline_arm=BASELINE_ARM,
         panel=PANEL,
         logical_capacity=CAPACITY,
         max_tokens=LIMIT,
