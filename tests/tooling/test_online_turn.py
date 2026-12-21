@@ -20,9 +20,34 @@ from bench.online.paired import (
 )
 from bench.online.live import idle
 from bench.online.service import counters
+from bench.online import workloads
+from bench.online.actor_check import function_tree
 
 
 class Online(unittest.TestCase):
+    def test_varied_experiment_panel(self):
+        cases = workloads.CASES
+        self.assertEqual({len(p["panel"]) for p in cases.values()}, {2, 4, 6})
+        self.assertEqual(cases["short"]["panel"], cases["memory"]["panel"])
+        self.assertEqual(cases["long"]["panel"], cases["spread"]["panel"])
+        self.assertEqual(set(COUNTS.items()) - set(workloads.COUNTS.items()), set())
+        for p in cases.values():
+            for order in p["orders"]:
+                self.assertEqual(sorted(order), list("CIJ"))
+        self.assertLess(max(workloads.COUNTS.values()) + 384, 32768)
+
+    def test_actor_checker_accepts_functions_only(self):
+        answer = "from typing import List\ndef f(x: List[int]):\n    return sum(x)"
+        self.assertEqual(len(function_tree(answer).body), 1)
+        for invalid in (
+            "print(1)",
+            "import os",
+            "def f():\n    import os",
+            "def f(x):\n    return x.read()",
+        ):
+            with self.assertRaises(ValueError):
+                function_tree(invalid)
+
     def test_queued_inference_never_grants_early_file_access(self):
         demand = dict(
             kind="initial_admission",

@@ -6,7 +6,7 @@ on:
     inputs:
       stage:
         type: choice
-        options: [probe, smoke, paired, coordination]
+        options: [probe, smoke, paired, coordination, varied]
         default: probe
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
       github.repository == 'lilong555/agentcloud' && github.ref == 'refs/heads/experiment/online-turn' &&
       (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[online-'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 105
     services:
       postgres:
         image: postgres:18-alpine
@@ -35,7 +35,7 @@ jobs:
       AGENTCLOUD_CI_WORKER_MEMORY_MIB: '1536'
       GOMAXPROCS: '2'
       GOFLAGS: '-p=2'
-      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
+      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,12 +48,15 @@ jobs:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
       - uses: astral-sh/setup-uv@v7
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied'
       - name: Validate inputs and install the locked DeerFlow adapter
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied'
         run: |
           python3 -m unittest discover -s tests/tooling -p test_online_turn.py -v
           bash adapters/deerflow/setup.sh
+      - name: Verify fixed HumanEval dataset and prompt inventory
+        if: env.STAGE == 'varied'
+        run: python3 -m bench.online.workloads --fetch
       - name: Prepare x86 gVisor MEMORY and two placement slots
         if: env.STAGE != 'probe'
         run: |
@@ -68,8 +71,8 @@ jobs:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -u -m bench.online.live
       - name: Replay matched user returns with shared model and execution limits
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination'
-        timeout-minutes: 35
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied'
+        timeout-minutes: 85
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: adapters/deerflow/.venv/bin/python -u -m bench.online.paired

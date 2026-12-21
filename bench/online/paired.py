@@ -6,12 +6,14 @@ import math
 import os
 from pathlib import Path
 import secrets
+import shutil
 import time
 
 from bench.analysis.resources import integrate
+from bench.online import workloads
 from bench.online.budget import Budget, CAPACITY
 from bench.online.corpus import TOOLS
-from bench.online.corpus import PANEL, MODEL_FILES, request_id, timeline, text, sha
+from bench.online.corpus import PANEL, MODEL_FILES, text, sha
 from bench.online.live import (
     OUT,
     coordinator,
@@ -94,7 +96,15 @@ def execute_stage(tools, execute):
 
 
 def run_one(
-    folder, base, token, budget, detached, index, begin, queued_inference=False
+    folder,
+    base,
+    token,
+    budget,
+    detached,
+    index,
+    begin,
+    queued_inference=False,
+    profile=None,
 ):
     from adapters.deerflow.provider import (
         AgentCloudSandbox,
@@ -102,10 +112,14 @@ def run_one(
         TOOL_SUBOP,
     )
 
-    run, source, call, gap = PANEL[index]
+    run, source, call, gap = (profile["panel"] if profile else PANEL)[index]
+    human = run.startswith("he-")
+    counts = workloads.COUNTS if profile else COUNTS
+    limit = profile["limit"] if profile else LIMIT
+    mib = profile["memory_mib"] if profile else 16
     shared = Client(base, token, timeout=100)
     sid = folder.name + "-s" + str(index)
-    initial = begin + index * 0.05
+    initial = begin + index * (profile["step_ms"] / 1000 if profile else 0.05)
     time.sleep(max(0, initial - time.time()))
     state = create(shared, sid, queued_inference=queued_inference)
     epoch = state["epoch"]
@@ -133,7 +147,7 @@ def run_one(
     origin = initial
     waiting = False
     idle_id = None
-    for turn, i, msgs, tools in timeline(run):
+    for turn, i, msgs, tools in workloads.sequence(run):
         direct = i == 0
         if turn and direct:
             origin = turns[0]["end"] + gap / 1e9
@@ -148,18 +162,29 @@ def run_one(
                 task["resume_s"] = time.monotonic() - start
                 epoch = box.epoch = state["epoch"]
         arrived = origin if direct else time.time()
-        key = request_id(msgs)
+        key = workloads.digest(run, msgs)
         logical = f"{sid}-t{turn}-{i}"
-        q, reason = budget.acquire(sid, COUNTS[key], direct)
-        response = invoke(shared, sid, epoch, logical, msgs, LIMIT, tools=TOOLS)
+        last = human or not tools
+        capture = [] if human else None
+        q, reason = budget.acquire(sid, counts[key], direct)
+        response = invoke(
+            shared,
+            sid,
+            epoch,
+            logical,
+            msgs,
+            limit,
+            tools=None if human else TOOLS,
+            capture=capture,
+        )
         actual = response["prompt"] + response["output"]
-        budget.finish(sid, actual, terminal=turn == 1 and not tools)
+        budget.finish(sid, actual, terminal=turn == 1 and last)
         require(
-            response["prompt"] == COUNTS[key],
+            response["prompt"] == counts[key],
             "tokenizer mismatch for "
             + key[:10]
             + " expected "
-            + str(COUNTS[key])
+            + str(counts[key])
             + " observed "
             + str(response["prompt"]),
         )
@@ -185,12 +210,22 @@ def run_one(
                 task["resume_s"] = time.monotonic() - start
                 epoch = box.epoch = state["epoch"]
             if waiting:
-                require(memory(shared, sid, epoch) == identity, "probe discontinuity")
+                require(
+                    memory(shared, sid, epoch, mib=mib) == identity,
+                    "probe discontinuity",
+                )
                 task["ram_match"] = True
-            require(
-                box.read_file("report.txt") == task_report(),
-                "cross-turn report mismatch",
-            )
+            if human:
+                require(
+                    sha(box.read_file("answer.py.txt").encode())
+                    == records[0]["answer_sha256"],
+                    "cross-turn answer mismatch",
+                )
+            else:
+                require(
+                    box.read_file("report.txt") == task_report(),
+                    "cross-turn report mismatch",
+                )
         if not turn and direct:
             if state["state"] == "WAITING_CAPACITY":
                 original = state
@@ -206,16 +241,26 @@ def run_one(
                     "initial handoff identity mismatch",
                 )
             task["before_first_operation"] = time.time()
-            identity = memory(shared, sid, epoch, True)
-            for file, content in MODEL_FILES.items():
-                box.write_file(file, content)
+            identity = memory(shared, sid, epoch, True, mib=mib)
+            task["memory_mib"] = mib
+            if not human:
+                for file, content in MODEL_FILES.items():
+                    box.write_file(file, content)
 
         def execute(pair):
             ordinal, item = pair
             op = TOOL_LOGICAL_ID.set(f"{logical}-{ordinal}")
             sub = TOOL_SUBOP.set(0)
             try:
-                tool(box, item)
+                if human:
+                    answer = capture[0]
+                    records[-1].update(
+                        problem=workloads.question(run, turn)["task_id"],
+                        answer_sha256=sha(answer.encode()),
+                        outcome=workloads.check_answer(box, run, turn, answer),
+                    )
+                else:
+                    tool(box, item)
             finally:
                 TOOL_SUBOP.reset(sub)
                 TOOL_LOGICAL_ID.reset(op)
@@ -223,7 +268,7 @@ def run_one(
         records[-1]["tool_start"] = time.time()
         execute_stage(tools, execute)
         records[-1].update(tool_count=len(tools), stage_end=time.time())
-        if not tools:
+        if last:
             turns.append(dict(turn=turn, origin=origin, end=time.time()))
             if turn == 0:
                 idle_id = logical
@@ -247,14 +292,14 @@ def p95(xs):
     return sorted(xs)[math.ceil(0.95 * len(xs)) - 1]
 
 
-def summarize(folder, tasks):
+def summarize(folder, tasks, panel=PANEL):
     states = json.loads((folder / "sessions.json").read_text())
     rows = [r for t in tasks for r in t["requests"]]
-    require(len(states) == len(tasks) == len(PANEL), "session conservation")
+    require(len(states) == len(tasks) == len(panel), "session conservation")
     require(
         len({r["attempt"] for r in rows})
         == len(rows)
-        == sum(1 for run, *_ in PANEL for _ in timeline(run)),
+        == sum(1 for run, *_ in panel for _ in workloads.sequence(run)),
         "attempt conservation",
     )
     require(
@@ -287,7 +332,9 @@ def summarize(folder, tasks):
         user95=pct(lambda r: r["direct"]),
         initial95=pct(lambda r: r["direct"] and not r["turn"]),
         return95=pct(lambda r: r["direct"] and r["turn"]),
-        auto95=pct(lambda r: not r["direct"]),
+        auto95=pct(lambda r: not r["direct"])
+        if any(not r["direct"] for r in rows)
+        else None,
         queue_s=sum(r["queue_s"] for r in rows),
         queue_events=sum(r["decision"] != "active" for r in rows),
         detached_calls=sum(r["actor"] == "SUSPENDED" for r in rows),
@@ -308,62 +355,105 @@ def summarize(folder, tasks):
     )
 
 
-def main():
-    import adapters.deerflow.provider  # noqa: F401 -- preload before the fixed arrival schedule
+def trial(folder, arm, profile=None):
+    panel = profile["panel"] if profile else PANEL
+    require(shutil.disk_usage(".").free >= 6 * 2**30, "disk guard")
+    detached = arm in "CDIJ"
+    with coordinator(
+        folder, detached, ttl_only=arm == "I", queued_inference=arm == "J"
+    ) as c:
+        budget = Budget(arm in "BD")
+        start = time.time() + 0.25
+        try:
+            with ThreadPoolExecutor(max_workers=len(panel)) as pool:
+                fs = [
+                    pool.submit(
+                        run_one,
+                        folder,
+                        c.base_url,
+                        c.token,
+                        budget,
+                        detached,
+                        i,
+                        start,
+                        arm == "J",
+                        profile,
+                    )
+                    for i in range(len(panel))
+                ]
+                tasks = [f.result() for f in fs]
+        finally:
+            save(folder / "decisions.json", budget.events)
+        require(not budget.programs, "outstanding logical work")
+    summary = summarize(folder, tasks, panel)
+    if profile and profile["kind"] == "humaneval":
+        summary["checks_passed"] = sum(
+            r["outcome"] == "passed" for t in tasks for r in t["requests"]
+        )
+        summary["both_passed"] = sum(
+            all(r["outcome"] == "passed" for r in t["requests"]) for t in tasks
+        )
+    return summary
 
-    trials = []
-    coordinated = os.environ.get("STAGE") == "coordination"
-    orders = COORDINATION_ORDERS if coordinated else ORDERS
+
+def main():
+    import adapters.deerflow.provider  # noqa: F401
+
+    stage = os.environ.get("STAGE")
+    varied = stage == "varied"
+    orders = COORDINATION_ORDERS if stage == "coordination" else ORDERS
     plan = dict(
         revision=os.environ["GITHUB_SHA"],
         run=os.environ["GITHUB_RUN_ID"],
-        orders=orders,
         baseline_arm=BASELINE_ARM,
-        panel=PANEL,
         logical_capacity=CAPACITY,
-        max_tokens=LIMIT,
-        counts=sha(text(COUNTS).encode()),
         ttl_s=30,
+        counts=sha(text(workloads.COUNTS if varied else COUNTS).encode()),
     )
-    if coordinated:
-        plan["study"] = "coordination"
+    if varied:
+        require(
+            set(workloads.generate_inputs()) == set(workloads.COUNTS), "input manifest"
+        )
+        profiles = workloads.CASES
+        plan.update(
+            study="varied", profiles=profiles, source_sha256=workloads.HUMAN_SHA
+        )
+    else:
+        profiles = {"": None}
+        plan.update(orders=orders, panel=PANEL, max_tokens=LIMIT)
+        if stage == "coordination":
+            plan["study"] = stage
     save(OUT / "plan.json", plan)
-    for block, order in enumerate(orders):
-        for arm in order:
-            folder = OUT / ("b" + str(block) + arm.lower() + secrets.token_hex(3))
-            detached = arm in "CDIJ"
-            print("starting", block, arm, flush=True)
-            with coordinator(
-                folder, detached, ttl_only=arm == "I", queued_inference=arm == "J"
-            ) as c:
-                budget = Budget(arm in "BD")
-                start = time.time() + 0.25
+    results = []
+    failed = []
+    for name, profile in profiles.items():
+        for block, order in enumerate(profile["orders"] if varied else orders):
+            for arm in order:
+                folder = OUT / ("b" + str(block) + arm.lower() + secrets.token_hex(3))
+                row = dict(arm=arm, block=block, folder=folder.name)
+                if varied:
+                    row["profile"] = name
+                print("starting", name, block, arm, flush=True)
                 try:
-                    with ThreadPoolExecutor(max_workers=len(PANEL)) as pool:
-                        fs = [
-                            pool.submit(
-                                run_one,
-                                folder,
-                                c.base_url,
-                                c.token,
-                                budget,
-                                detached,
-                                i,
-                                start,
-                                arm == "J",
-                            )
-                            for i in range(len(PANEL))
-                        ]
-                        tasks = [f.result() for f in fs]
-                finally:
-                    save(folder / "decisions.json", budget.events)
-                require(not budget.programs, "outstanding logical work")
-            summary = dict(
-                arm=arm, block=block, folder=folder.name, **summarize(folder, tasks)
-            )
-            trials.append(summary)
-            save(OUT / "results.json", trials)
-            print(json.dumps(summary), flush=True)
+                    row.update(trial(folder, arm, profile))
+                except Exception as exc:
+                    if not varied:
+                        raise
+                    row["failed"] = type(exc).__name__
+                    failed.append(folder.name)
+                    # Keep partial receipts without releasing arguments or model data.
+                    import traceback
+
+                    print(traceback.extract_tb(exc.__traceback__)[-1], flush=True)
+                results.append(row)
+                save(OUT / "results.json", results)
+                print(json.dumps(row), flush=True)
+                if row.get("failed"):
+                    require(
+                        (folder / "cleanup.jsonl").is_file() and len(failed) < 3,
+                        "stop after infrastructure failure",
+                    )
+    require(not failed, "incomplete workload matrix")
     print("paired matrix passed", flush=True)
 
 

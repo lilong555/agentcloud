@@ -39,7 +39,7 @@ def fields(lines):
 
 if __name__ == "__main__":
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    deadline = time.monotonic() + min(int(sys.argv[1]), 3600)
+    deadline = time.monotonic() + min(int(sys.argv[1]), 6600)
     while time.monotonic() < deadline:
         begin = time.monotonic()
         try:

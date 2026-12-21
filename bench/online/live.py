@@ -350,7 +350,7 @@ def idle(c, sid, epoch, phase, turn_id):
     )
 
 
-def invoke(c, sid, epoch, request, messages, limit, *, tools=None):
+def invoke(c, sid, epoch, request, messages, limit, *, tools=None, capture=None):
     payload = dict(
         model=MODEL,
         messages=messages,
@@ -378,6 +378,8 @@ def invoke(c, sid, epoch, request, messages, limit, *, tools=None):
                 and out["usage"]["completion_tokens"] > 0,
                 f"incomplete SSE response: finish={choice.get('finish_reason')}, first_kind={r.get('first_token_kind')}, usage={bool(out.get('usage'))}",
             )
+            if capture is not None:
+                capture.append(choice["message"].get("content") or "")
             return dict(
                 first=stamp(r["first_token_at"]),
                 kind=r["first_token_kind"],
@@ -396,17 +398,21 @@ def invoke(c, sid, epoch, request, messages, limit, *, tools=None):
     raise TimeoutError("upstream completion timeout")
 
 
-def memory(c, sid, epoch, initial=False):
+def memory(c, sid, epoch, initial=False, *, mib=16):
     if initial:
         source = Path("bench/workloads/actor_mix.py").read_text()
         r = c.tool(
             sid, epoch, "install", "file_write", path="actor_mix.py", content=source
         )
         require(r["status"] == "COMPLETED", "probe installation")
-    cmd = "python3 actor_mix.py " + ("start --memory-mib 16" if initial else "proof")
+    require(mib in {16, 64}, "unsupported working set")
+    cmd = "python3 actor_mix.py " + (
+        f"start --memory-mib {mib}" if initial else "proof"
+    )
     r = c.tool(sid, epoch, "proof-" + str(epoch), "shell", command=cmd)
     require(r["status"] == "COMPLETED" and r["result"]["exit_code"] == 0, "probe read")
     proof = json.loads(r["result"]["stdout"])
+    require(proof["heap_bytes"] == mib * 2**20, "working set mismatch")
     return [proof[k] for k in ("nonce", "heap_sha256", "pid", "ast_identity")]
 
 
