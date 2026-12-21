@@ -7,11 +7,11 @@ import urllib.request
 
 def main():
     counts = {}
-    for digest, msgs in json.load(sys.stdin).items():
+    for digest, body in json.load(sys.stdin).items():
         data = json.dumps(
             dict(
                 model="Qwen4-35B-A3B",
-                messages=msgs,
+                **body,
                 chat_template_kwargs={"reasoning_effort": "off"},
             )
         ).encode()

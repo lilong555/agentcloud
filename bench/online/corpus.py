@@ -9,6 +9,46 @@ import json
 from pathlib import Path
 
 from runtime.coding.repository import MODEL_FILES
+from runtime.coding.model_agent import TOOLS as CODING_TOOLS
+
+
+# A declared tool catalogue is also needed for the model server to stream
+# tool arguments when a historical function call is part of the prompt.
+def schema(name, description, fields):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {k: {"type": "string"} for k in fields},
+                "required": fields,
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+TOOLS = [
+    schema(
+        "upload_research_file",
+        "上传UTF-8研究资料并由Actor核验文件哈希。",
+        ["name", "content"],
+    ),
+    schema(
+        "fetch_research_source",
+        "Fetch an explicitly supplied research source and persist its citation in the workspace.",
+        ["source"],
+    ),
+    schema(
+        "write_research_report",
+        "Write the final report after all supplied sources have been read.",
+        ["content"],
+    ),
+    *CODING_TOOLS,
+]
+
 
 SOURCES = Path("docs/evidence/real-model")
 # TraceLab development only. First three distinct session rows with a gap
@@ -128,11 +168,15 @@ def timeline(run):
 
 
 def request_id(messages):
-    return sha(text(messages).encode())
+    return sha(text(dict(messages=messages, tools=TOOLS)).encode())
 
 
 def token_inputs():
-    return {request_id(msg): msg for run, *_ in PANEL for _, _, msg, _ in timeline(run)}
+    return {
+        request_id(msg): dict(messages=msg, tools=TOOLS)
+        for run, *_ in PANEL
+        for _, _, msg, _ in timeline(run)
+    }
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # AgentCloud
 
+[在线用户回访与沙箱恢复实验](docs/ONLINE_TURNS.md)在外置 Harness 下独立验证跨轮 TTL、原生容量压力回收与 Qwen4 逻辑预算。
+
 **调度研究状态：`CONCLUDED / FROZEN`（2026-11-22）。** Native 准入、生产 v2、真实 MEMORY 测量与限定范围校准 DES 已交付。公开轨迹的后台进程生命周期证据与个人实验预算促成本阶段主动收敛，v3 未实现。[统一收敛结论](docs/SCHEDULING_RESEARCH_CONCLUSION.md) · [收尾交付与回归](docs/evidence/research-closure/2026-11-22/README.md)
 
 **64 个有状态 Agent 共享 4 个 gVisor Warm 槽位，实现 16× 沙箱超卖。** AgentCloud 在模型等待期间回收沙箱，在交互返回时恢复内存状态，并把工具副作用、恢复成本和首次准入尾延迟纳入同一条可对账的执行链路。

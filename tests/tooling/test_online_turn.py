@@ -2,16 +2,25 @@ import unittest
 from unittest.mock import patch
 
 from bench.online.budget import Budget, Program
-from bench.online.corpus import PANEL, coding, timeline, request_id
+from bench.online.corpus import PANEL, coding, timeline, request_id, TOOLS
 from bench.online.paired import COUNTS, ORDERS
 
 
 class Online(unittest.TestCase):
     def test_complete_composite_plan(self):
         keys = set()
+        names = {t["function"]["name"] for t in TOOLS}
+        self.assertEqual(len(names), 6)
         for source, _, _, gap in PANEL:
             self.assertGreater(gap, 30 * 10**9)
             records = list(timeline(source))
+            self.assertTrue(
+                all(
+                    tool["name"] in names
+                    for _, _, _, tools in records
+                    for tool in tools
+                )
+            )
             self.assertEqual(len(records), len(coding(source)) + 4)
             self.assertEqual(
                 [turn for turn, _, _, tools in records if not tools], [0, 1]

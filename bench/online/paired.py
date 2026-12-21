@@ -10,6 +10,7 @@ import time
 
 from bench.analysis.resources import integrate
 from bench.online.budget import Budget, CAPACITY
+from bench.online.corpus import TOOLS
 from bench.online.corpus import PANEL, MODEL_FILES, request_id, timeline, text, sha
 from bench.online.live import (
     OUT,
@@ -130,7 +131,7 @@ def run_one(folder, base, token, budget, detached, index, begin):
         key = request_id(msgs)
         logical = f"{sid}-t{turn}-{i}"
         q, reason = budget.acquire(sid, COUNTS[key], direct)
-        response = invoke(shared, sid, epoch, logical, msgs, LIMIT)
+        response = invoke(shared, sid, epoch, logical, msgs, LIMIT, tools=TOOLS)
         actual = response["prompt"] + response["output"]
         budget.finish(sid, actual, terminal=turn == 1 and not tools)
         require(
@@ -282,6 +283,8 @@ def summarize(folder, tasks):
 
 
 def main():
+    import adapters.deerflow.provider  # noqa: F401 -- preload before the fixed arrival schedule
+
     trials = []
     plan = dict(
         revision=os.environ["GITHUB_SHA"],

@@ -325,7 +325,7 @@ def idle(c, sid, epoch, phase):
     )
 
 
-def invoke(c, sid, epoch, request, messages, limit):
+def invoke(c, sid, epoch, request, messages, limit, *, tools=None):
     payload = dict(
         model=MODEL,
         messages=messages,
@@ -335,6 +335,8 @@ def invoke(c, sid, epoch, request, messages, limit):
         temperature=0,
         max_tokens=limit,
     )
+    if tools:
+        payload["tools"] = tools
     c.request(sid, request, payload)
     deadline = time.monotonic() + 110
     while time.monotonic() < deadline:
@@ -349,7 +351,7 @@ def invoke(c, sid, epoch, request, messages, limit):
                 and choice["finish_reason"]
                 and r.get("first_token_at")
                 and out["usage"]["completion_tokens"] > 0,
-                "incomplete SSE response",
+                f"incomplete SSE response: finish={choice.get('finish_reason')}, first_kind={r.get('first_token_kind')}, usage={bool(out.get('usage'))}",
             )
             return dict(
                 first=stamp(r["first_token_at"]),
