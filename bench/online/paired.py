@@ -76,6 +76,21 @@ def tool(box, item):
         raise ValueError("unreviewed tool")
 
 
+def execute_stage(tools, execute):
+    # The recorded Coding harness executes its entire tool list in order.
+    # Only the two independent DeerFlow research sources ran concurrently.
+    if len(tools) > 1 and all(t["name"] == "fetch_research_source" for t in tools):
+        require(
+            len({t["result"]["citation_path"] for t in tools}) == len(tools),
+            "overlapping source writes",
+        )
+        with ThreadPoolExecutor(max_workers=2) as group:
+            list(group.map(execute, enumerate(tools)))
+    else:
+        for pair in enumerate(tools):
+            execute(pair)
+
+
 def run_one(folder, base, token, budget, detached, index, begin):
     from adapters.deerflow.provider import (
         AgentCloudSandbox,
@@ -168,7 +183,7 @@ def run_one(folder, base, token, budget, detached, index, begin):
                 require(memory(shared, sid, epoch) == identity, "probe discontinuity")
                 task["ram_match"] = True
             require(
-                box.read_file("report.txt") == task_report(run),
+                box.read_file("report.txt") == task_report(),
                 "cross-turn report mismatch",
             )
         if not turn and direct:
@@ -186,17 +201,7 @@ def run_one(folder, base, token, budget, detached, index, begin):
                 TOOL_SUBOP.reset(sub)
                 TOOL_LOGICAL_ID.reset(op)
 
-        if len(tools) > 1:
-            # Only independent reads or distinct research paths share a stage.
-            require(
-                {x["name"] for x in tools}
-                in ({"read_file"}, {"fetch_research_source"}),
-                "unsafe parallel replay",
-            )
-            with ThreadPoolExecutor(max_workers=4) as group:
-                list(group.map(execute, enumerate(tools)))
-        elif tools:
-            execute((0, tools[0]))
+        execute_stage(tools, execute)
         records[-1].update(tool_count=len(tools), stage_end=time.time())
         if not tools:
             turns.append(dict(turn=turn, origin=origin, end=time.time()))
@@ -211,7 +216,7 @@ def run_one(folder, base, token, budget, detached, index, begin):
     return task
 
 
-def task_report(run):
+def task_report():
     from bench.online.corpus import research
 
     return research()[2]

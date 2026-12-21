@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from bench.online.budget import Budget, Program
 from bench.online.corpus import PANEL, coding, timeline, request_id, TOOLS
-from bench.online.paired import COUNTS, ORDERS
+from bench.online.paired import COUNTS, ORDERS, execute_stage
 
 
 class Online(unittest.TestCase):
@@ -29,6 +29,22 @@ class Online(unittest.TestCase):
         self.assertEqual(keys, set(COUNTS))
         self.assertEqual(ORDERS[0], ORDERS[1][::-1])
         self.assertEqual(set(ORDERS[0]), set("ABCD"))
+
+    def test_recorded_mixed_stage_is_ordered(self):
+        batch = coding("406e455fc4dd")[0]
+        self.assertEqual([x["name"] for x in batch], ["shell"] + ["read_file"] * 4)
+        with patch(
+            "bench.online.paired.ThreadPoolExecutor",
+            side_effect=AssertionError("mixed stage must serialize"),
+        ):
+            executed = []
+            execute_stage(batch, executed.append)
+            self.assertEqual(executed, list(enumerate(batch)))
+        for run, *_ in PANEL:
+            for _, _, _, tools in timeline(run):
+                seen = []
+                execute_stage(tools, seen.append)
+                self.assertEqual(sorted(seen), list(enumerate(tools)))
 
     def test_acting_cap_and_reasoning_full(self):
         plain = Budget(False)

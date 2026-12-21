@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+from collections import Counter
 from pathlib import Path
 from statistics import mean, median
 
@@ -140,6 +141,8 @@ def verify(root):
     deleted = check_teardown(root / "smoke")
     attempts = set()
     rows = []
+    returns = []
+    types = Counter()
     schedule = [(block, arm) for block, order in enumerate(ORDERS) for arm in order]
     for (block, arm), record in zip(schedule, read(root / "results.json"), strict=True):
         require([block, arm] == [record["block"], record["arm"]], "pair order changed")
@@ -148,11 +151,33 @@ def verify(root):
         tasks = [read(folder / f"{folder.name}-s{i}.json") for i in range(len(PANEL))]
         for i, t in enumerate(tasks):
             check_task(t, i, arm, attempts)
+            r = next(r for r in t["requests"] if r["turn"] and r["direct"])
+            returns.append(
+                dict(
+                    arm=arm,
+                    block=block,
+                    index=i,
+                    state=t["return_state"],
+                    first_kind=r["kind"],
+                    ttft=r["ttft"],
+                    logical_queue_s=r["queue_s"],
+                    restore_s=t.get("resume_s", 0),
+                    first_tool_end_s=r["stage_end"] - r["arrived"],
+                    turn_s=t["turns"][1]["end"] - r["arrived"],
+                )
+            )
         deleted += check_teardown(folder)
         computed = summarize(folder, tasks)
         for k, v in computed.items():
             require(math.isclose(v, record[k], abs_tol=1.0e-8), "stale metric " + k)
         requests = [r for t in tasks for r in t["requests"]]
+        types.update(
+            (
+                ("return" if r["turn"] else "initial") if r["direct"] else "auto",
+                r["kind"],
+            )
+            for r in requests
+        )
         demand = [d for s in read(folder / "sessions.json") for d in s["admissions"]]
         loans = [e for e in read(folder / "decisions.json") if e["event"] == "loan"]
         rows.append(
@@ -166,7 +191,7 @@ def verify(root):
                 user_within5=sum(r["direct"] and r["ttft"] <= 5 for r in requests),
                 user_count=sum(r["direct"] for r in requests),
                 auto_count=sum(not r["direct"] for r in requests),
-                ready_to_first_tool_end50=median(
+                return_to_first_tool_end50=median(
                     r["stage_end"] - r["arrived"]
                     for r in requests
                     if r["direct"] and r["turn"]
@@ -211,12 +236,16 @@ def verify(root):
                 "session95",
                 "tasks_per_hour",
                 "actor_gb_s_per_session",
-                "ready_to_first_tool_end50",
+                "return_to_first_tool_end50",
             )
         }
     return dict(
         plan=plan,
         attempts=len(attempts),
+        first_chunks={
+            phase + "_" + kind: n for (phase, kind), n in sorted(types.items())
+        },
+        returns=returns,
         verified_deletions=deleted,
         groups=groups,
         changes_pct_per_block=pairs,
