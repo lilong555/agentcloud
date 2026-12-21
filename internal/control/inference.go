@@ -77,7 +77,7 @@ func (c *Controller) submitWithContext(ctx context.Context, tenant, id, logicalI
 		}
 		return copyValue(r), nil
 	}
-	if s.Gate != "OPEN" || s.State != "RUNNING" {
+	if (s.Gate != "OPEN" || s.State != "RUNNING") && !c.detachedInference(s) {
 		return nil, problem(423, "admission_closed", "model registration requires open session admission")
 	}
 	if len(c.state.Requests) >= c.cfg.MaxRequests {
@@ -135,7 +135,7 @@ func (c *Controller) Request(tenant, id, requestID string, claimEpoch uint64) (*
 		return nil, problem(404, "request_not_found", "model request not found")
 	}
 	if claimEpoch != 0 {
-		if claimEpoch != s.Epoch || s.Gate != "OPEN" {
+		if claimEpoch != s.Epoch || (s.Gate != "OPEN" && !c.detachedInference(s)) {
 			return nil, problem(409, "stale_epoch", "claim requires the active execution epoch")
 		}
 		if r.Status != "COMPLETED" {

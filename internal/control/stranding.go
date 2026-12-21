@@ -162,6 +162,9 @@ func (c *Controller) ObserveIdle(ctx context.Context, tenant, id string, input I
 		if s.Epoch != input.ExpectedEpoch {
 			return nil, problem(409, "stale_epoch", "execution epoch differs")
 		}
+		if c.cfg.TurnIdleTTL > 0 && (!c.turnQuietLocked(s) || time.Duration(input.TTLMS)*time.Millisecond <= c.cfg.TurnIdleTTL) {
+			return nil, problem(409, "turn_not_idle", "external turn requires settled work and an observation longer than the idle timeout")
+		}
 		if len(s.IdleWindows) >= 4096 {
 			return nil, problem(429, "idle_window_quota", "idle window capacity reached")
 		}

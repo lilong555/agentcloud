@@ -21,6 +21,8 @@ import (
 )
 
 type Config struct {
+	TurnIdleTTL               time.Duration
+	DetachedInference         bool
 	ResearchRunID             string
 	QuiesceDrainTimeout       time.Duration
 	QuiesceCooldown           time.Duration
@@ -156,6 +158,12 @@ func New(ctx context.Context, cfg Config) (*Controller, error) {
 	if cfg.KVObservationMaxAge < time.Millisecond || cfg.KVObservationMaxAge > time.Minute || cfg.KVMaxReleaseDelay < v2UnknownWait || cfg.KVMaxReleaseDelay > time.Minute {
 		return nil, errors.New("KV observation age must be 1ms..1m; release delay must be 2s..1m")
 	}
+	if cfg.TurnIdleTTL < 0 || cfg.TurnIdleTTL >= 10*time.Minute || (cfg.TurnIdleTTL > 0 && cfg.EnableAutonomousScheduler) {
+		return nil, errors.New("turn idle TTL must be below the idle observation limit and use its own scheduler")
+	}
+	if cfg.DetachedInference && (cfg.EnableAutonomousScheduler || cfg.Signals != nil) {
+		return nil, errors.New("detached external inference requires an independent model endpoint")
+	}
 	if cfg.SchedulerShadow && (!cfg.EnableExperimentControls || !cfg.EnableAutonomousScheduler) {
 		return nil, errors.New("scheduler shadow requires experiment controls and autonomous scheduler")
 	}
@@ -257,6 +265,10 @@ func New(ctx context.Context, cfg Config) (*Controller, error) {
 	go c.strandingLoop()
 	c.workers.Add(1)
 	go c.autonomousLoop()
+	if cfg.TurnIdleTTL > 0 {
+		c.workers.Add(1)
+		go c.turnIdleLoop()
+	}
 	c.wakeAdmission()
 	for i := 0; i < cfg.ModelConcurrency; i++ {
 		c.workers.Add(1)
@@ -811,6 +823,14 @@ func (c *Controller) lifecycle(ctx context.Context, tenant, id, action string, i
 	if action == "resume" {
 		admission = c.resumeAdmissionLocked(ctx, s, input.OperationID)
 		c.startAdmissionLocked(s, admission)
+	}
+	if candidate, ok := ctx.Value(turnKey{}).(turnCandidate); ok {
+		current, eligible := c.turnCandidateLocked(time.Now())
+		if !eligible || current != candidate {
+			c.mu.Unlock()
+			return nil, nil, problem(409, "turn_changed", "turn or capacity changed before quiesce")
+		}
+		c.event(s, "turn.suspend."+candidate.reason, candidate.window)
 	}
 	previousState, previousBarrier := s.State, s.BarrierGeneration
 	prepared := s.State == "CHECKPOINTED"

@@ -53,6 +53,8 @@ func serve(args []string, stdout, stderr io.Writer) error {
 	allowShell := flags.Bool("allow-local-shell", false, "enable controlled local development shell commands")
 	modelConcurrency := flags.Int("model-concurrency", 4, "maximum parallel physical model attempts")
 	modelTimeout := flags.Duration("model-timeout", 120*time.Second, "deadline for one physical model attempt")
+	turnTTL := flags.Duration("turn-idle-ttl", 0, "suspend explicitly idle external sessions on timeout or native capacity pressure")
+	detached := flags.Bool("external-suspended-inference", false, "allow external inference against committed suspended sessions")
 	experimentControls := flags.Bool("enable-experiment-controls", false, "enable explicit session ablation groups A..E")
 	dynamoURL := flags.String("dynamo-control-url", os.Getenv("AGENTCLOUD_DYNAMO_CONTROL_URL"), "native execution control origin")
 	tenantTokensFile := flags.String("dynamo-tenant-tokens-file", "", "私有JSON文件 {tenant-id: native-control-token}")
@@ -190,7 +192,7 @@ func serve(args []string, stdout, stderr io.Writer) error {
 		}
 		sink = bridge
 	}
-	c, err := control.New(ctx, control.Config{ResearchRunID: *researchRun, EnableAutonomousScheduler: *autonomous, SchedulerInterval: *schedulerInterval, SchedulerStableFor: *schedulerStable, SchedulerIdlePrior: *schedulerIdlePrior, SchedulerPolicy: *schedulerPolicy, SchedulerShadow: *schedulerShadow, KVCalibration: kvCalibration, KVObservationMaxAge: *kvObservationMaxAge, KVResumeMaxAge: *kvResumeMaxAge, KVMinimumSamples: *kvMinimumSamples, KVMaxReleaseDelay: *kvMaxReleaseDelay, Observability: telemetry, Signals: sink, DataDir: *data, DatabaseURL: *database, Backend: execution, ModelURL: *modelURL, ModelAPIKey: os.Getenv("AGENTCLOUD_MODEL_API_KEY"), ModelConcurrency: *modelConcurrency, ModelTimeout: *modelTimeout, Tokens: bindings, EnableExperimentControls: *experimentControls, SnapshotGC: control.SnapshotGCConfig{Disabled: *snapshotGCDisabled, Keep: *snapshotKeep, Interval: *snapshotGCInterval, Batch: *snapshotGCBatch, OrphanGrace: *snapshotOrphanGrace}})
+	c, err := control.New(ctx, control.Config{TurnIdleTTL: *turnTTL, DetachedInference: *detached, ResearchRunID: *researchRun, EnableAutonomousScheduler: *autonomous, SchedulerInterval: *schedulerInterval, SchedulerStableFor: *schedulerStable, SchedulerIdlePrior: *schedulerIdlePrior, SchedulerPolicy: *schedulerPolicy, SchedulerShadow: *schedulerShadow, KVCalibration: kvCalibration, KVObservationMaxAge: *kvObservationMaxAge, KVResumeMaxAge: *kvResumeMaxAge, KVMinimumSamples: *kvMinimumSamples, KVMaxReleaseDelay: *kvMaxReleaseDelay, Observability: telemetry, Signals: sink, DataDir: *data, DatabaseURL: *database, Backend: execution, ModelURL: *modelURL, ModelAPIKey: os.Getenv("AGENTCLOUD_MODEL_API_KEY"), ModelConcurrency: *modelConcurrency, ModelTimeout: *modelTimeout, Tokens: bindings, EnableExperimentControls: *experimentControls, SnapshotGC: control.SnapshotGCConfig{Disabled: *snapshotGCDisabled, Keep: *snapshotKeep, Interval: *snapshotGCInterval, Batch: *snapshotGCBatch, OrphanGrace: *snapshotOrphanGrace}})
 	if err != nil {
 		return err
 	}

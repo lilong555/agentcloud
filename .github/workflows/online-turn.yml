@@ -20,16 +20,51 @@ jobs:
       (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[online-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 55
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: agentcloud
+          POSTGRES_PASSWORD: agentcloud-ci
+          POSTGRES_DB: agentcloud_substrate
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U agentcloud -d agentcloud_substrate" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      AGENTCLOUD_DATABASE_URL: postgresql://agentcloud:agentcloud-ci@127.0.0.1:5432/agentcloud_substrate?sslmode=disable
+      AGENTCLOUD_TEST_PG_ADMIN: postgresql://agentcloud:agentcloud-ci@127.0.0.1:5432/agentcloud_substrate?sslmode=disable
+      AGENTCLOUD_CI_WORKER_MEMORY_MIB: '1536'
+      GOMAXPROCS: '2'
+      GOFLAGS: '-p=2'
       STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Verify Runner to Qwen4 with authenticated SSE
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
+      - name: Prepare x86 gVisor MEMORY and two placement slots
+        if: env.STAGE != 'probe'
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(getconf PAGESIZE)" = 4096
+          bash scripts/ci_live_prepare.sh
+          python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 896
+      - name: Verify turn-only release and Qwen inference against a sleeping Actor
+        if: env.STAGE != 'probe'
+        timeout-minutes: 7
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
+        run: python3 -u -m bench.online.live
+      - name: Clean up owned port forwards and disposable cluster
+        if: always() && env.STAGE != 'probe'
+        run: |
+          python3 scripts/ci_live_cleanup.py
+          cp docs/evidence/ci-live-cleanup.json artifacts/online/runner-cleanup.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
