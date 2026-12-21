@@ -7,10 +7,12 @@ from collections import Counter
 from pathlib import Path
 from statistics import mean, median
 
+from bench.analysis.resources import integrate
 from bench.online.corpus import PANEL, request_id, sha, text, timeline
 from bench.online.budget import CAPACITY
-from bench.online.live import require, save, TTL
-from bench.online.paired import COUNTS, LIMIT, ORDERS, summarize
+from bench.online.live import require, save, stamp, TTL
+from bench.online.paired import COUNTS, LIMIT, ORDERS, p95, summarize
+from bench.online.qwen import MODEL
 
 
 def read(path):
@@ -26,13 +28,19 @@ def check_teardown(path):
     require(
         len({d["object"]["uid"] for d in deleted}) == len(deleted), "duplicate deletion"
     )
+    actors = {d["object"]["uid"] for d in deleted if d["object"]["kind"] == "actor"}
     require(
-        sum(d["object"]["kind"] == "actor" for d in deleted) == len(states),
-        "missing actor cleanup",
+        actors == {s["uid"] for s in states}
+        and len(actors) == len(states)
+        and all(actors)
+        and len({s["session"] for s in states}) == len(states),
+        "actor identity mismatch",
     )
     tags = sum(d["object"]["kind"] == "tag" for d in deleted)
     require(
-        tags == sum(r["action"] == "suspend" for s in states for r in s["lifecycle"]),
+        len(actors) + tags == len(deleted)
+        and tags
+        == sum(r["action"] == "suspend" for s in states for r in s["lifecycle"]),
         "missing snapshot cleanup",
     )
     for s in states:
@@ -57,7 +65,44 @@ def check_teardown(path):
     return len(deleted)
 
 
-def check_task(t, index, arm, attempts):
+def check_path(t, state, arm):
+    """Cross-check the receipt path independently of the timing comparison."""
+    returning = t["return_state"]
+    require(returning in {"RUNNING", "SUSPENDED"}, "invalid return state")
+    suspended = returning == "SUSPENDED"
+    cycles = int(suspended)
+    require(
+        state["epoch"] == 1 + cycles
+        and Counter(r["kind"] for r in state["admissions"])
+        == Counter(initial_admission=1, resume_admission=cycles)
+        and Counter(r["action"] for r in state["lifecycle"])
+        == Counter(suspend=1 + cycles, resume=cycles),
+        "unexpected admission or lifecycle",
+    )
+    suspends = [r["id"] for r in state["lifecycle"] if r["action"] == "suspend"]
+    require("terminal" in suspends, "missing final checkpoint")
+    causes = [
+        name
+        for name in ("ttl", "pressure")
+        for event in suspends
+        if event.startswith("turn-" + name + "-")
+    ]
+    require(len(causes) == cycles, "missing inter-turn checkpoint cause")
+    require(
+        bool(t.get("ram_match")) == suspended
+        and (t.get("resume_s", 0) > 0) == suspended,
+        "missing continuity check",
+    )
+    for r in t["requests"]:
+        detached = suspended and arm in "CD" and r["turn"] == 1 and r["direct"]
+        require(
+            r["actor"] == ("SUSPENDED" if detached else "RUNNING"),
+            "wrong actor state at inference",
+        )
+    return causes[0] if causes else "resident"
+
+
+def check_task(t, index, attempts):
     source, row, call, gap = PANEL[index]
     require(
         (t["source"], t["timing_row"], t["trigger_index"], t["gap_ns"])
@@ -65,10 +110,24 @@ def check_task(t, index, arm, attempts):
         "panel mismatch",
     )
     require(t["status"] == "passed" and len(t["turns"]) == 2, "missing user turn")
+    a, b = t["turns"]
+    require(
+        (a["turn"], b["turn"]) == (0, 1)
+        and t["start"]
+        == a["origin"]
+        <= t["created"]
+        <= a["end"]
+        <= b["origin"]
+        <= b["end"]
+        <= t["completed"]
+        <= t["closed"],
+        "invalid session clock",
+    )
     require(
         abs(t["turns"][1]["origin"] - t["turns"][0]["end"] - gap / 1e9) < 0.00001,
         "changed gap",
     )
+    previous = t["start"]
     for request, (turn, step, msgs, tools) in zip(
         t["requests"], timeline(source), strict=True
     ):
@@ -83,13 +142,20 @@ def check_task(t, index, arm, attempts):
             "wrong request position",
         )
         require(
-            request["arrived"]
+            previous
+            <= request["arrived"]
             <= request["sent"]
             <= request["first"]
             <= request["done"]
             <= request["stage_end"],
             "causality",
         )
+        require(
+            request["stage_end"] <= t["turns"][turn]["end"]
+            and 0 <= request["queue_s"] <= request["sent"] - request["arrived"] + 1e-5,
+            "stage outside turn or invalid logical queue",
+        )
+        previous = request["stage_end"]
         if step == 0:
             require(
                 request["arrived"] == t["turns"][turn]["origin"], "changed user clock"
@@ -105,16 +171,85 @@ def check_task(t, index, arm, attempts):
             "invalid physical attempt",
         )
         attempts.add(request["attempt"])
-        if request["actor"] == "SUSPENDED":
+
+
+def check_decisions(events, tasks, arm):
+    expected = {
+        t["session"]: [(r["decision"], r["prompt"], r["direct"]) for r in t["requests"]]
+        for t in tasks
+    }
+    observed = {k: [] for k in expected}
+    for e in events:
+        if e["event"] == "loan":
+            require(arm in "BD" and e["tokens"] > 0, "unexpected loan")
+            continue
+        require(e["session"] in expected, "foreign budget session")
+        if e["event"] != "restore":
             require(
-                arm in "CD" and turn == 1 and step == 0, "unexpected detached request"
+                e["event"] in {"active", "initial", "paused"}
+                or (e["event"] == "user_reserve" and arm in "BD" and not e["direct"]),
+                "unexpected logical rule",
             )
-    if t["return_state"] == "SUSPENDED":
-        require(t.get("ram_match") and t["resume_s"] > 0, "missing continuity check")
+            observed[e["session"]].append(
+                (e["event"], e["request_tokens"], e["direct"])
+            )
+    require(observed == expected, "budget log disagrees with model requests")
+
+
+def queue_core(request):
+    """Intersection of all possible queue intervals inside [arrival, dispatch]."""
+    left = request["sent"] - request["queue_s"]
+    right = request["arrived"] + request["queue_s"]
+    return left, max(left, right)
+
+
+def queued_actors(folder, tasks, states):
+    samples = list(map(json.loads, (folder / "workers.jsonl").read_text().splitlines()))
+    result = []
+    for i, task in enumerate(tasks):
+        uid = states[task["session"]]["uid"]
+        for r in task["requests"]:
+            if r["direct"] or r["decision"] == "active":
+                continue
+            left, right = queue_core(r)
+            usage = integrate(samples, {uid}, [], [], left, right, 2)
+            overlaps = {}
+            for j, other in enumerate(tasks):
+                if j == i:
+                    continue
+                for d in states[other["session"]]["admissions"]:
+                    if d["kind"] == "resume_admission":
+                        # This interval includes backend service as well as queueing.
+                        overlap = min(right, stamp(d["ready_at"])) - max(
+                            left, stamp(d["requested_at"])
+                        )
+                        if overlap > 0:
+                            overlaps[str(j)] = overlap
+            result.append(
+                dict(
+                    index=i,
+                    turn=r["turn"],
+                    step=r["step"],
+                    reason=r["decision"],
+                    queue_s=r["queue_s"],
+                    core_s=right - left,
+                    core_reserved_gb_s=usage["actor_reserved_gb_s"],
+                    core_coverage=usage["resource_coverage_fraction"],
+                    other_resume_overlap_s=overlaps,
+                )
+            )
+    return result
 
 
 def verify(root):
     plan = read(root / "plan.json")
+    probe = read(root / "preflight.json")
+    require(
+        probe["model"] == MODEL
+        and probe["done"]
+        and probe["context"] >= max(COUNTS.values()) + LIMIT,
+        "model identity or context mismatch",
+    )
     require(
         plan["panel"] == list(map(list, PANEL)) and plan["orders"] == list(ORDERS),
         "plan mismatch",
@@ -135,13 +270,18 @@ def verify(root):
     )
     smoke = read(root / "smoke/smoke.json")
     require(
-        smoke["ram_match"] and smoke["write_fenced"] and smoke["ttl"] == TTL,
+        smoke["status"] == "passed"
+        and smoke["model"] == MODEL
+        and smoke["ram_match"]
+        and smoke["write_fenced"]
+        and smoke["ttl"] == TTL,
         "failed smoke",
     )
     deleted = check_teardown(root / "smoke")
     attempts = set()
     rows = []
     returns = []
+    queues = []
     types = Counter()
     schedule = [(block, arm) for block, order in enumerate(ORDERS) for arm in order]
     for (block, arm), record in zip(schedule, read(root / "results.json"), strict=True):
@@ -149,8 +289,17 @@ def verify(root):
         folder = root / record["folder"]
         require(folder.resolve().parent == root.resolve(), "invalid artifact path")
         tasks = [read(folder / f"{folder.name}-s{i}.json") for i in range(len(PANEL))]
+        states = {s["session"]: s for s in read(folder / "sessions.json")}
+        events = read(folder / "decisions.json")
+        check_decisions(events, tasks, arm)
         for i, t in enumerate(tasks):
-            check_task(t, i, arm, attempts)
+            require(
+                t["session"] == f"{folder.name}-s{i}"
+                and abs(t["start"] - tasks[0]["start"] - i * 0.05) < 1e-5,
+                "changed session identity or arrival offset",
+            )
+            check_task(t, i, attempts)
+            cause = check_path(t, states[t["session"]], arm)
             r = next(r for r in t["requests"] if r["turn"] and r["direct"])
             returns.append(
                 dict(
@@ -158,10 +307,19 @@ def verify(root):
                     block=block,
                     index=i,
                     state=t["return_state"],
+                    cause=cause,
                     first_kind=r["kind"],
                     ttft=r["ttft"],
+                    pre_dispatch_s=r["sent"] - r["arrived"],
+                    dispatch_to_first_s=r["first"] - r["sent"],
                     logical_queue_s=r["queue_s"],
                     restore_s=t.get("resume_s", 0),
+                    resume_capacity_s=sum(
+                        d["capacity_wait_ms"]
+                        for d in states[t["session"]]["admissions"]
+                        if d["kind"] == "resume_admission"
+                    )
+                    / 1000,
                     first_tool_end_s=r["stage_end"] - r["arrived"],
                     turn_s=t["turns"][1]["end"] - r["arrived"],
                 )
@@ -178,8 +336,10 @@ def verify(root):
             )
             for r in requests
         )
-        demand = [d for s in read(folder / "sessions.json") for d in s["admissions"]]
-        loans = [e for e in read(folder / "decisions.json") if e["event"] == "loan"]
+        demand = [d for s in states.values() for d in s["admissions"]]
+        loans = [e for e in events if e["event"] == "loan"]
+        stalls = queued_actors(folder, tasks, states)
+        queues.extend(dict(block=block, arm=arm, **s) for s in stalls)
         rows.append(
             dict(
                 block=block,
@@ -188,6 +348,17 @@ def verify(root):
                 return50=median(
                     r["ttft"] for r in requests if r["direct"] and r["turn"]
                 ),
+                return_turn95=p95(
+                    [t["turns"][1]["end"] - t["turns"][1]["origin"] for t in tasks]
+                ),
+                return_within5=sum(
+                    r["direct"] and r["turn"] and r["ttft"] <= 5 for r in requests
+                ),
+                auto_queued=sum(
+                    not r["direct"] and r["decision"] != "active" for r in requests
+                ),
+                auto_queue_s=sum(r["queue_s"] for r in requests if not r["direct"]),
+                auto_queue_core_gb_s=sum(s["core_reserved_gb_s"] for s in stalls),
                 user_within5=sum(r["direct"] and r["ttft"] <= 5 for r in requests),
                 user_count=sum(r["direct"] for r in requests),
                 auto_count=sum(not r["direct"] for r in requests),
@@ -231,6 +402,7 @@ def verify(root):
                 "user95",
                 "return95",
                 "return50",
+                "return_turn95",
                 "auto95",
                 "turn95",
                 "session95",
@@ -241,11 +413,15 @@ def verify(root):
         }
     return dict(
         plan=plan,
+        preflight=probe,
+        smoke=smoke,
+        runner_cleanup=cleanup,
         attempts=len(attempts),
         first_chunks={
             phase + "_" + kind: n for (phase, kind), n in sorted(types.items())
         },
         returns=returns,
+        auto_queues=queues,
         verified_deletions=deleted,
         groups=groups,
         changes_pct_per_block=pairs,

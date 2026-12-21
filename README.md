@@ -1,6 +1,6 @@
 # AgentCloud
 
-[在线用户回访与沙箱恢复实验](docs/ONLINE_TURNS.md)在外置 Harness 下独立验证跨轮 TTL、原生容量压力回收与 Qwen4 逻辑预算。
+[在线用户回访与沙箱恢复实测](docs/ONLINE_TURNS.md)在外置 Harness 下完成 280 次 Ascend Qwen4 推理和 24 次 gVisor MEMORY 回访恢复。三会话竞争两槽位时，先推理能提早获得工具参数，指数衰减、先恢复组的双轮任务吞吐最高。[逐次回访对照图](docs/evidence/online-turn/returns.svg)
 
 **调度研究状态：`CONCLUDED / FROZEN`（2026-11-22）。** Native 准入、生产 v2、真实 MEMORY 测量与限定范围校准 DES 已交付。公开轨迹的后台进程生命周期证据与个人实验预算促成本阶段主动收敛，v3 未实现。[统一收敛结论](docs/SCHEDULING_RESEARCH_CONCLUSION.md) · [收尾交付与回归](docs/evidence/research-closure/2026-11-22/README.md)
 

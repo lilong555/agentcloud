@@ -1,12 +1,104 @@
 import unittest
 from unittest.mock import patch
 
+from bench.online.audit import check_decisions, check_path, queue_core
 from bench.online.budget import Budget, Program
 from bench.online.corpus import PANEL, coding, timeline, request_id, TOOLS
 from bench.online.paired import COUNTS, ORDERS, execute_stage
+from bench.online.service import counters
 
 
 class Online(unittest.TestCase):
+    def test_queue_core_excludes_dispatch_uncertainty(self):
+        # A six-second wait within a ten-second span covers only [4, 6] for sure.
+        r = dict(arrived=0, sent=10, queue_s=6)
+        self.assertEqual(queue_core(r), (4, 6))
+        self.assertEqual(queue_core(dict(r, queue_s=4)), (6, 6))
+
+    def test_user_return_must_match_actual_actor_and_epoch(self):
+        task = dict(
+            return_state="SUSPENDED",
+            ram_match=True,
+            resume_s=0.2,
+            requests=[
+                dict(actor="SUSPENDED", turn=1, direct=True),
+                dict(actor="RUNNING", turn=1, direct=False),
+            ],
+        )
+        session = dict(
+            epoch=2,
+            admissions=[dict(kind="initial_admission"), dict(kind="resume_admission")],
+            lifecycle=[
+                dict(action="suspend", id="turn-ttl-42"),
+                dict(action="resume"),
+                dict(action="suspend", id="terminal"),
+            ],
+        )
+        self.assertEqual(check_path(task, session, "C"), "ttl")
+        with self.assertRaisesRegex(RuntimeError, "actor state"):
+            check_path(task, session, "A")
+        with self.assertRaisesRegex(RuntimeError, "lifecycle"):
+            check_path(task, dict(session, epoch=3), "C")
+        with self.assertRaisesRegex(RuntimeError, "continuity"):
+            check_path(dict(task, ram_match=False), session, "C")
+
+    def test_budget_log_must_match_model_and_arm(self):
+        tasks = [
+            dict(
+                session="a",
+                requests=[dict(decision="user_reserve", prompt=300, direct=False)],
+            )
+        ]
+        event = dict(
+            session="a", event="user_reserve", request_tokens=300, direct=False
+        )
+        check_decisions([event, dict(event="restore", session="a")], tasks, "D")
+        with self.assertRaisesRegex(RuntimeError, "rule"):
+            check_decisions([event], tasks, "C")
+        with self.assertRaisesRegex(RuntimeError, "disagrees"):
+            check_decisions([dict(event, request_tokens=301)], tasks, "B")
+
+    def test_service_alignment_requires_clean_counters(self):
+        trial = dict(models=1, length_stops=1, prompt=16, output=8)
+        baseline = dict(
+            request_success_total_length=3,
+            request_success_total_abort=0,
+            prompt_tokens_total=16,
+            generation_tokens_total=8,
+            prefix_cache_queries_total=16,
+            prefix_cache_hits_total=4,
+        )
+        after = dict(
+            baseline,
+            request_success_total_length=4,
+            prompt_tokens_total=32,
+            generation_tokens_total=16,
+            prefix_cache_queries_total=32,
+            prefix_cache_hits_total=12,
+        )
+        samples = [
+            dict(baseline, at=0),
+            dict(baseline, at=1),
+            dict(after, at=2),
+            dict(after, at=3),
+        ]
+
+        def aligned(rows):
+            return counters(rows, 0.5, 2.5, trial)
+
+        self.assertEqual(aligned(samples)["prefix_ratio"], 0.5)
+        self.assertEqual(aligned(samples[1:])["status"], "unobserved")
+        for index, key, value in [
+            (1, "prompt_tokens_total", 0),
+            (3, "request_success_total_abort", 1),
+            (3, "generation_tokens_total", 24),
+        ]:
+            changed = [dict(s) for s in samples]
+            changed[index][key] = value
+            result = aligned(changed)
+            self.assertEqual(result["status"], "global_only")
+            self.assertIsNone(result["prefix_ratio"])
+
     def test_complete_composite_plan(self):
         keys = set()
         names = {t["function"]["name"] for t in TOOLS}

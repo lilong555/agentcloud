@@ -9,20 +9,38 @@ from bench.online.audit import read
 
 def counters(samples, start, end, trial):
     window = [r for r in samples if start <= r["at"] <= end]
-    before = [r for r in samples if r["at"] < start]
+    before = [r for r in samples if start - 2 <= r["at"] < start]
     after = [r for r in samples if end < r["at"] <= end + 2]
     if not window or not before or not after:
         return {"status": "unobserved"}
     first, last = before[-1], after[0]
     deltas = {
-        k: last[k] - first[k] for k in first.keys() & last.keys() if "_total" in k
+        k: last[k] - first[k]
+        for k in sorted(first.keys() & last.keys())
+        if "_total" in k
     }
-    actual = sum(v for k, v in deltas.items() if k.startswith("request_success_total_"))
+    series = [first] + window + [last]
+    gap = max(b["at"] - a["at"] for a, b in zip(series, series[1:]))
+    actual = deltas.get("request_success_total_length", 0) + deltas.get(
+        "request_success_total_stop", 0
+    )
     matched = (
         actual == trial["models"]
+        and deltas.get("request_success_total_length") == trial["length_stops"]
+        and not any(
+            v
+            for k, v in deltas.items()
+            if k.startswith("request_success_total_")
+            and k not in {"request_success_total_length", "request_success_total_stop"}
+        )
         and deltas.get("prompt_tokens_total") == trial["prompt"]
         and deltas.get("generation_tokens_total") == trial["output"]
-        and all(x >= 0 for x in deltas.values())
+        and gap <= 2
+        and all(
+            k in a and k in b and a[k] <= b[k]
+            for k in deltas
+            for a, b in zip(series, series[1:])
+        )
     )
     maxima = {
         k: max(r[k] for r in window)
@@ -35,11 +53,11 @@ def counters(samples, start, end, trial):
         deltas=deltas,
         peak_sample=maxima,
         samples=len(window),
-        sample_gap_s=max(
-            b["at"] - a["at"] for a, b in zip([first] + window, window + [last])
-        ),
+        sample_gap_s=gap,
         prefix_ratio=deltas["prefix_cache_hits_total"] / queried
-        if matched and queried and "prefix_cache_hits_total" in deltas
+        if matched
+        and queried
+        and 0 <= deltas.get("prefix_cache_hits_total", -1) <= queried
         else None,
     )
 
@@ -48,6 +66,8 @@ def summarize_service(root, path):
     data = [
         r for r in map(json.loads, path.read_text().splitlines()) if "error" not in r
     ]
+    if any(a["at"] >= b["at"] for a, b in zip(data, data[1:])):
+        raise ValueError("non-monotonic service samples")
     result = []
     for trial in read(root / "results.json"):
         folder = root / trial["folder"]
