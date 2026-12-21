@@ -84,7 +84,7 @@ def check_links(root, documents):
     return count, errors
 
 
-def inspect(root=ROOT):
+def inspect(root=ROOT, archived_production=False):
     manifest = json.loads((root / CLOSURE / 'manifest.json').read_text())
     errors = []
     for name in ('bench/configs/research-readiness.json', 'docs/evidence/pre-v3/qualification.json',
@@ -105,7 +105,10 @@ def inspect(root=ROOT):
     errors.extend(link_errors)
     base = manifest['production_reference_commit']
     scopes = manifest['protected_source_paths']
-    changed = subprocess.check_output(['git', 'diff', base, '--name-only', '--', *scopes],
+    # Verify the closed v3 work against its original production reference.
+    # Later features have their own CI. Evidence hashes and links still target HEAD.
+    end = ['b8ee12a70435f33cf3d139f845d059471a818a69'] if archived_production else []
+    changed = subprocess.check_output(['git', 'diff', base, *end, '--name-only', '--', *scopes],
                                       cwd=root, text=True).splitlines()
     untracked = subprocess.check_output(['git', 'ls-files', '--others', '--exclude-standard', '--', *scopes],
                                         cwd=root, text=True).splitlines()
@@ -129,7 +132,7 @@ def inspect(root=ROOT):
     report = dict(schema_version=1, status='failed' if errors else 'passed',
                   scope='frozen_delivery_integrity', research_status='CONCLUDED', execution_state='FROZEN',
                   checked_local_links=count, production_reference_commit=base,
-                  protected_source_changes=changed + untracked,
+                  protected_source_changes=changed + untracked, protected_source_end=end[0] if end else 'worktree',
                   remote_raw_verification='archived receipt; current invocation verifies local metadata only',
                   errors=errors)
     return report
@@ -138,10 +141,11 @@ def inspect(root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--refresh-indexes', action='store_true')
+    parser.add_argument('--archived-production', action='store_true', help='compare the frozen production sources at research closure')
     args = parser.parse_args()
     if args.refresh_indexes:
         update_indexes()
-    report = inspect()
+    report = inspect(archived_production=args.archived_production)
     print(json.dumps(report, indent=2))
     return 0 if report['status'] == 'passed' else 1
 

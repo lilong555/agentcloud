@@ -47,6 +47,13 @@ jobs:
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
+      - uses: astral-sh/setup-uv@v7
+        if: env.STAGE == 'paired'
+      - name: Validate inputs and install the locked DeerFlow adapter
+        if: env.STAGE == 'paired'
+        run: |
+          python3 -m unittest discover -s tests/tooling -p test_online_turn.py -v
+          bash adapters/deerflow/setup.sh
       - name: Prepare x86 gVisor MEMORY and two placement slots
         if: env.STAGE != 'probe'
         run: |
@@ -60,6 +67,12 @@ jobs:
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -u -m bench.online.live
+      - name: Replay matched user returns with shared model and execution limits
+        if: env.STAGE == 'paired'
+        timeout-minutes: 35
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
+        run: adapters/deerflow/.venv/bin/python -u -m bench.online.paired
       - name: Clean up owned port forwards and disposable cluster
         if: always() && env.STAGE != 'probe'
         run: |

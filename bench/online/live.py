@@ -81,7 +81,21 @@ class Workers:
                     workers[row["worker_name"]] = cap
                     record = dict(
                         at=row["at"],
-                        worker=row["worker_name"],
+                        worker_name=row["worker_name"],
+                        assignments={
+                            "actorAssignments": [
+                                dict(
+                                    actorUid=a.get("actorUid")
+                                    or a.get("actor", {}).get("uid"),
+                                    resources={
+                                        "memoryBytes": a.get("resources", {}).get(
+                                            "memoryBytes"
+                                        )
+                                    },
+                                )
+                                for a in row["assignments"].get("actorAssignments", [])
+                            ]
+                        },
                         sample=row["observation"],
                         capacity=cap,
                         allocated=row["worker_allocated"],
@@ -107,6 +121,7 @@ def cleanup(client, temp, path):
         evidence.append(
             dict(
                 session=s["session_id"],
+                uid=s.get("actor_uid"),
                 state=s["state"],
                 epoch=s["epoch"],
                 fidelity=s["actual_fidelity"],
@@ -400,7 +415,13 @@ def smoke():
         else:
             raise RuntimeError("tool bypassed gate")
         t = time.monotonic()
-        ready = resume(c, sid, s)
+        ready = wait_state(c, sid, {"RUNNING"})
+        require(
+            ready["epoch"] == epoch + 1
+            and ready["actual_fidelity"] == "MEMORY"
+            and "denied" not in ready["tools"],
+            "gated write or resume identity",
+        )
         restore = time.monotonic() - t
         require(memory(c, sid, ready["epoch"]) == before, "lost memory continuity")
         c.lifecycle(sid, "suspend", ready["epoch"], "terminal")

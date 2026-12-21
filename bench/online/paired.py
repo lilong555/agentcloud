@@ -1,0 +1,334 @@
+"""Paired, fixed-branch external user turns using the actual DeerFlow Sandbox adapter."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import time
+
+from bench.analysis.resources import integrate
+from bench.online.budget import Budget, CAPACITY
+from bench.online.corpus import PANEL, MODEL_FILES, request_id, timeline, text, sha
+from bench.online.live import (
+    OUT,
+    coordinator,
+    create,
+    idle,
+    invoke,
+    memory,
+    require,
+    resume,
+    save,
+    wait_state,
+)
+from runtime.client import Client
+
+COUNTS = json.loads(Path(__file__).with_name("counts.json").read_text())
+LIMIT = 64
+ORDERS = ("ABDC", "CDBA")
+
+
+def tool(box, item):
+    name, res = item["name"], item["result"]
+    if name in (
+        "upload_research_file",
+        "fetch_research_source",
+        "write_research_report",
+    ):
+        # Replay the archived remote source replies into a fresh workspace.
+        # The historical server URL and file digest belong to the old run.
+        if name == "upload_research_file":
+            path, content = res["upload_path"], res["content"]
+        elif name == "fetch_research_source":
+            path, content = res["citation_path"], text(res["document"])
+        else:
+            path, content = res["path"], res["report"]
+        box.write_file(path, content)
+        require(box.read_file(path) == content, "research workspace mismatch")
+        return
+    args = item["arguments"]
+    if name == "shell":
+        actual = box._call("shell", **args)
+        require(actual["exit_code"] == res["exit_code"], "recorded test exit changed")
+        for marker in (
+            "Ran 4 tests",
+            "Ran 0 tests",
+            "FAILED (failures=3)",
+            "command not found",
+            "OK",
+        ):
+            if marker in res.get("stderr", ""):
+                require(
+                    marker in actual.get("stderr", ""),
+                    "missing test assertion " + marker,
+                )
+    elif name == "read_file":
+        require(
+            box.read_file(args["path"]) == res.get("content", ""), "source identity"
+        )
+    elif name == "write_file":
+        box.write_file(args["path"], args["content"])
+        require(box.read_file(args["path"]) == res["content"], "patch mismatch")
+    else:
+        raise ValueError("unreviewed tool")
+
+
+def run_one(folder, base, token, budget, detached, index, begin):
+    from adapters.deerflow.provider import (
+        AgentCloudSandbox,
+        TOOL_LOGICAL_ID,
+        TOOL_SUBOP,
+    )
+
+    run, source, call, gap = PANEL[index]
+    shared = Client(base, token, timeout=100)
+    sid = folder.name + "-s" + str(index)
+    initial = begin + index * 0.05
+    time.sleep(max(0, initial - time.time()))
+    state = create(shared, sid)
+    epoch = state["epoch"]
+    box = AgentCloudSandbox(sid, shared, epoch)
+    identity = None
+    turns = []
+    records = []
+    path = folder / (sid + ".json")
+    task = dict(
+        session=sid,
+        source=run,
+        timing_row=source,
+        trigger_index=call,
+        gap_ns=gap,
+        start=initial,
+        created=time.time(),
+        requests=records,
+        turns=turns,
+    )
+
+    def commit():
+        save(path, task)
+
+    commit()
+    origin = initial
+    waiting = False
+    for turn, i, msgs, tools in timeline(run):
+        direct = i == 0
+        if turn and direct:
+            origin = turns[0]["end"] + gap / 1e9
+            time.sleep(max(0, origin - time.time()))
+            idle(shared, sid, epoch, "END")
+            state = wait_state(shared, sid, {"SUSPENDED", "RUNNING"})
+            waiting = state["state"] == "SUSPENDED"
+            task["return_state"] = state["state"]
+            if waiting and not detached:
+                start = time.monotonic()
+                state = resume(shared, sid, state)
+                task["resume_s"] = time.monotonic() - start
+                epoch = box.epoch = state["epoch"]
+        arrived = origin if direct else time.time()
+        key = request_id(msgs)
+        logical = f"{sid}-t{turn}-{i}"
+        q, reason = budget.acquire(sid, COUNTS[key], direct)
+        response = invoke(shared, sid, epoch, logical, msgs, LIMIT)
+        actual = response["prompt"] + response["output"]
+        budget.finish(sid, actual, terminal=turn == 1 and not tools)
+        require(
+            response["prompt"] == COUNTS[key],
+            "tokenizer mismatch for "
+            + key[:10]
+            + " expected "
+            + str(COUNTS[key])
+            + " observed "
+            + str(response["prompt"]),
+        )
+        records.append(
+            dict(
+                turn=turn,
+                step=i,
+                direct=direct,
+                arrived=arrived,
+                ttft=response["first"] - arrived,
+                digest=key,
+                queue_s=q,
+                decision=reason,
+                actor=state["state"],
+                **response,
+            )
+        )
+        commit()
+        if turn and direct:
+            if waiting and detached:
+                start = time.monotonic()
+                state = resume(shared, sid, state)
+                task["resume_s"] = time.monotonic() - start
+                epoch = box.epoch = state["epoch"]
+            if waiting:
+                require(memory(shared, sid, epoch) == identity, "probe discontinuity")
+                task["ram_match"] = True
+            require(
+                box.read_file("report.txt") == task_report(run),
+                "cross-turn report mismatch",
+            )
+        if not turn and direct:
+            identity = memory(shared, sid, epoch, True)
+            for file, content in MODEL_FILES.items():
+                box.write_file(file, content)
+
+        def execute(pair):
+            ordinal, item = pair
+            op = TOOL_LOGICAL_ID.set(f"{logical}-{ordinal}")
+            sub = TOOL_SUBOP.set(0)
+            try:
+                tool(box, item)
+            finally:
+                TOOL_SUBOP.reset(sub)
+                TOOL_LOGICAL_ID.reset(op)
+
+        if len(tools) > 1:
+            # Only independent reads or distinct research paths share a stage.
+            require(
+                {x["name"] for x in tools}
+                in ({"read_file"}, {"fetch_research_source"}),
+                "unsafe parallel replay",
+            )
+            with ThreadPoolExecutor(max_workers=4) as group:
+                list(group.map(execute, enumerate(tools)))
+        elif tools:
+            execute((0, tools[0]))
+        records[-1].update(tool_count=len(tools), stage_end=time.time())
+        if not tools:
+            turns.append(dict(turn=turn, origin=origin, end=time.time()))
+            if turn == 0:
+                idle(shared, sid, epoch, "START")
+        commit()
+    task["completed"] = time.time()
+    shared.lifecycle(sid, "suspend", epoch, "terminal")
+    task["closed"] = time.time()
+    task["status"] = "passed"
+    commit()
+    return task
+
+
+def task_report(run):
+    from bench.online.corpus import research
+
+    return research()[2]
+
+
+def p95(xs):
+    return sorted(xs)[math.ceil(0.95 * len(xs)) - 1]
+
+
+def summarize(folder, tasks):
+    states = json.loads((folder / "sessions.json").read_text())
+    rows = [r for t in tasks for r in t["requests"]]
+    require(len(states) == len(tasks) == len(PANEL), "session conservation")
+    require(
+        len({r["attempt"] for r in rows})
+        == len(rows)
+        == sum(1 for run, *_ in PANEL for _ in timeline(run)),
+        "attempt conservation",
+    )
+    require(
+        all(s["state"] == "SUSPENDED" and s["watermark"] == s["tools"] for s in states),
+        "missing tool receipt",
+    )
+    start = min(t["start"] for t in tasks)
+    end = max(t["completed"] for t in tasks)
+    samples = list(map(json.loads, (folder / "workers.jsonl").read_text().splitlines()))
+    usage = integrate(samples, {s["uid"] for s in states}, [], [], start, end, 2)
+    require(
+        usage["resource_coverage_fraction"] > 0.95 and usage["actor_reserved_gb_s"] > 0,
+        "insufficient resource evidence",
+    )
+
+    def pct(pred):
+        return p95([r["ttft"] for r in rows if pred(r)])
+
+    suspensions = [
+        r["id"] for s in states for r in s["lifecycle"] if r["action"] == "suspend"
+    ]
+    resumed = sum(bool(t.get("ram_match")) for t in tasks)
+    require(
+        resumed == sum(s.startswith("turn-") for s in suspensions), "unverified resume"
+    )
+    return dict(
+        users=len(tasks),
+        models=len(rows),
+        operations=sum(s["tools"] for s in states),
+        user95=pct(lambda r: r["direct"]),
+        initial95=pct(lambda r: r["direct"] and not r["turn"]),
+        return95=pct(lambda r: r["direct"] and r["turn"]),
+        auto95=pct(lambda r: not r["direct"]),
+        queue_s=sum(r["queue_s"] for r in rows),
+        queue_events=sum(r["decision"] != "active" for r in rows),
+        detached_calls=sum(r["actor"] == "SUSPENDED" for r in rows),
+        turn95=p95([t["end"] - t["origin"] for s in tasks for t in s["turns"]]),
+        session95=p95([s["completed"] - s["start"] for s in tasks]),
+        prompt=sum(r["prompt"] for r in rows),
+        output=sum(r["output"] for r in rows),
+        length_stops=sum(r["finish"] == "length" for r in rows),
+        elapsed=end - start,
+        tasks_per_hour=3600 * len(tasks) / (end - start),
+        calls_per_second=len(rows) / (end - start),
+        ttl=sum(x.startswith("turn-ttl") for x in suspensions),
+        pressure=sum(x.startswith("turn-pressure") for x in suspensions),
+        resumes=resumed,
+        coverage=usage["resource_coverage_fraction"],
+        actor_gb_s=usage["actor_reserved_gb_s"],
+        actor_gb_s_per_session=usage["actor_reserved_gb_s"] / len(tasks),
+    )
+
+
+def main():
+    trials = []
+    plan = dict(
+        revision=os.environ["GITHUB_SHA"],
+        run=os.environ["GITHUB_RUN_ID"],
+        orders=ORDERS,
+        panel=PANEL,
+        logical_capacity=CAPACITY,
+        max_tokens=LIMIT,
+        counts=sha(text(COUNTS).encode()),
+        ttl_s=30,
+    )
+    save(OUT / "plan.json", plan)
+    for block, order in enumerate(ORDERS):
+        for arm in order:
+            folder = OUT / ("b" + str(block) + arm.lower() + secrets.token_hex(3))
+            detached = arm in "CD"
+            print("starting", block, arm, flush=True)
+            with coordinator(folder, detached) as c:
+                budget = Budget(arm in "BD")
+                start = time.time() + 0.25
+                try:
+                    with ThreadPoolExecutor(max_workers=len(PANEL)) as pool:
+                        fs = [
+                            pool.submit(
+                                run_one,
+                                folder,
+                                c.base_url,
+                                c.token,
+                                budget,
+                                detached,
+                                i,
+                                start,
+                            )
+                            for i in range(len(PANEL))
+                        ]
+                        tasks = [f.result() for f in fs]
+                finally:
+                    save(folder / "decisions.json", budget.events)
+                require(not budget.programs, "outstanding logical work")
+            summary = dict(
+                arm=arm, block=block, folder=folder.name, **summarize(folder, tasks)
+            )
+            trials.append(summary)
+            save(OUT / "results.json", trials)
+            print(json.dumps(summary), flush=True)
+    print("paired matrix passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

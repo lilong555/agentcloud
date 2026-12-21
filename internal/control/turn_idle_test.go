@@ -39,8 +39,6 @@ func TestTurnOnlyExternalSuspendAndInference(t *testing.T) {
 	if _, err = c.ObserveIdle(ctx, "tenant-a", "warm", idle); err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.Tool(ctx, "tenant-a", "warm", ToolRequest{ID: "forbidden", Kind: "file_write", Path: "f", Epoch: s.Epoch})
-	assertCode(t, err, "admission_closed")
 	if _, err = c.Submit("tenant-a", "warm", "return", []byte(payload)); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +63,16 @@ func TestTurnOnlyExternalSuspendAndInference(t *testing.T) {
 			t.Fatal("invalid state admitted")
 		}
 	}
+	// A rejected tool publishes a native resume demand. Verify that the
+	// request itself was fenced and only the demand survives.
+	_, err = c.Tool(ctx, "tenant-a", "warm", ToolRequest{ID: "forbidden", Kind: "file_write", Path: "f", Epoch: s.Epoch})
+	assertCode(t, err, "admission_closed")
+
+	waitFor(t, func() bool {
+		state, _ := c.Get("tenant-a", "warm")
+		return state.State == "RUNNING" && state.Epoch == s.Epoch+1 && state.Tools["forbidden"] == nil
+	})
+
 }
 
 func TestPressureLRUAndReturningUserFence(t *testing.T) {
