@@ -1,0 +1,39 @@
+name: Online turn MEMORY and Qwen4
+on:
+  push:
+    branches: [experiment/online-turn]
+  workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        options: [probe, smoke, paired]
+        default: probe
+permissions:
+  contents: read
+concurrency:
+  group: agentcloud-online-turn
+  cancel-in-progress: false
+jobs:
+  replay:
+    if: >-
+      github.repository == 'lilong555/agentcloud' && github.ref == 'refs/heads/experiment/online-turn' &&
+      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[online-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Runner to Qwen4 with authenticated SSE
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
+        run: python3 -m bench.online.qwen
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: online-turn-${{ env.STAGE }}
+          path: artifacts/online/
+          if-no-files-found: error
+          retention-days: 14
