@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import csv
+from math import ceil
 from pathlib import Path
 from statistics import mean
 
@@ -13,6 +14,51 @@ from bench.online.context_report import lines, same
 from bench.online.live import require, save, stamp
 from bench.online.paired import p95
 from bench.online.service import counters
+
+
+def population(index, checks):
+    sessions = [index[src.workspace(0, i)] for i in range(len(src.PANEL["sessions"]))]
+    verified = [r for rows in sessions + [index[src.PROBE]] for r in rows]
+    require(
+        checks == [f"{r['key']} {r['n']} True" for r in verified],
+        "incomplete independent tokenizer checks",
+    )
+    ordinary = [r for rows in sessions for r in rows[:-1]]
+    direct = [
+        r for rows in sessions for i, r in enumerate(rows[:-1]) if not i or r["gap_ms"]
+    ]
+    gaps = [r["gap_ms"] for r in direct if r["gap_ms"]]
+    turns = [
+        [r for r in rows if r["turn"] == t]
+        for rows in sessions
+        for t in range(rows[-2]["turn"] + 1)
+    ]
+
+    def stats(values):
+        seq = sorted(values)
+        return dict(
+            n=len(seq),
+            minimum=seq[0],
+            p50=seq[ceil(0.5 * len(seq)) - 1],
+            p90=seq[ceil(0.9 * len(seq)) - 1],
+            maximum=seq[-1],
+            mean=mean(seq),
+        )
+
+    return dict(
+        token_checks=len(verified),
+        repositories=dict(Counter(s["repo"] for s in src.PANEL["sessions"])),
+        turns_per_window=stats(rows[-2]["turn"] + 1 for rows in sessions),
+        calls_per_turn=stats(len(t) for t in turns),
+        tools_per_turn=stats(sum(len(r["tools"]) for r in t) for t in turns),
+        calls_by_tool=dict(Counter(x["name"] for r in ordinary for x in r["tools"])),
+        all_prompt=stats(r["n"] for r in ordinary),
+        direct_prompt=stats(r["n"] for r in direct),
+        initial_prompt_total=sum(rows[0]["n"] for rows in sessions),
+        gap_ms=stats(gaps),
+        gap_under_30s=sum(g < 30000 for g in gaps),
+        gap_at_least_300s=sum(g >= 300000 for g in gaps),
+    )
 
 
 def check_calls(task, session, index, trial, attempts):
@@ -331,6 +377,17 @@ def check_batch(root, trial, index, ledger, samples, attempts):
     field.reconcile(rows, ledger)
     require(fragments == [(r["kind"], r["model_finish"]) for r in rows], "stream kind")
     service = counters(samples, trial["first"], trial["last"], trial)
+    retries = {
+        r["prompt_sha256"]: r["pre_stream_rejections"]
+        for r in ledger
+        if r["pre_stream_rejections"]
+    }
+    require(
+        all(len(v) <= 2 and set(v) <= {429, 503} for v in retries.values()),
+        "invalid rejection",
+    )
+    if retries:
+        require(service["status"] == "counts_matched", "unreconciled upstream replay")
     idle = [
         dict(uid=states[t["session"]]["uid"], start=a["end"], end=b["arrival"])
         for t in tasks
@@ -366,6 +423,7 @@ def check_batch(root, trial, index, ledger, samples, attempts):
     result = dict(
         **trial,
         service=service,
+        retries=retries,
         ordinary=counts(ordinary),
         retire=counts([r for r in rows if r["terminal"]]),
         sessions=len(tasks),
@@ -502,6 +560,9 @@ def report(artifact, metrics, out):
         run=cleanup["github_run_id"],
         commit=commit,
         settings=plan,
+        population=population(
+            index, (metrics.parent / "token-checks.txt").read_text().splitlines()
+        ),
         serving=cfg,
         preflight=counts(preflight),
         calls=totals,

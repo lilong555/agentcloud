@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import lzma
@@ -88,6 +89,23 @@ def text_hash(content):
     return hashlib.sha256(content.encode()).hexdigest()
 
 
+@asynccontextmanager
+async def open_stream(post, *, flow):
+    """Only retry an explicit pre-stream rejection on this inert replay worker."""
+    rejections = []
+    for delay in (0, 1, 3) if flow else (0,):
+        if delay:
+            await asyncio.sleep(delay)
+        async with post() as stream:
+            if stream.status == 200:
+                yield stream, rejections
+                return
+            if stream.status not in (429, 503) or not flow:
+                raise RuntimeError(f"upstream HTTP {stream.status}")
+            rejections.append(stream.status)
+    raise RuntimeError(f"upstream rejected all attempts: {rejections}")
+
+
 async def serve(model_path, ledger, capacity):
     import aiohttp
     from dynamo.llm import (
@@ -145,14 +163,16 @@ async def serve(model_path, ledger, capacity):
         first_kind = None
         finish = usage = None
         done = False
-        async with client.post(
-            base + "/chat/completions",
-            json=payload,
-            allow_redirects=False,
-            headers={"Authorization": "Bearer " + key},
-        ) as stream:
-            if stream.status != 200:
-                raise RuntimeError(f"upstream HTTP {stream.status}")
+
+        def post():
+            return client.post(
+                base + "/chat/completions",
+                json=payload,
+                allow_redirects=False,
+                headers={"Authorization": "Bearer " + key},
+            )
+
+        async with open_stream(post, flow=flow) as (stream, rejections):
             async for line in stream.content:
                 if not line.startswith(b"data:"):
                     continue
@@ -200,9 +220,10 @@ async def serve(model_path, ledger, capacity):
                         first_kind=first_kind,
                         **(
                             {
+                                "pre_stream_rejections": rejections,
                                 "cached": (
                                     usage.get("prompt_tokens_details") or {}
-                                ).get("cached_tokens")
+                                ).get("cached_tokens"),
                             }
                             if flow
                             else {}

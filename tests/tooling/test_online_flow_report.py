@@ -39,7 +39,7 @@ class PairTests(unittest.TestCase):
         self.assertEqual(summary["automatic"]["ttft"]["n"], 1)
 
     def test_rejects_shifted_and_duplicated_attempts(self):
-        sid = "wf512"
+        sid = report.src.workspace(0, 12)
         trial = dict(first=0, step=4, batch=0, arm="D")
         session = dict(
             session=sid,

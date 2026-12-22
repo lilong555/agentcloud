@@ -129,3 +129,39 @@ class FlowTests(unittest.TestCase):
                 inventory.resolve(ids, limit + 1)
             with self.assertRaises(KeyError):
                 inventory.resolve(ids[:-1], limit)
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    def responses(self, statuses):
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+
+        @asynccontextmanager
+        async def post():
+            yield SimpleNamespace(status=statuses.pop(0))
+
+        return post
+
+    async def test_rejected_before_stream(self):
+        from bench.online.native_worker import open_stream
+
+        with patch("bench.online.native_worker.asyncio.sleep"):
+            async with open_stream(self.responses([503, 429, 200]), flow=True) as (
+                stream,
+                rejected,
+            ):
+                self.assertEqual(stream.status, 200)
+                self.assertEqual(rejected, [503, 429])
+            for statuses, flow in (([503], False), ([401], True), ([503] * 3, True)):
+                with self.assertRaises(RuntimeError):
+                    async with open_stream(self.responses(statuses), flow=flow):
+                        self.fail("unexpected acceptance")
+
+    async def test_no_replay_after_acceptance(self):
+        from bench.online.native_worker import open_stream
+
+        statuses = [200, 200]
+        with self.assertRaises(EOFError):
+            async with open_stream(self.responses(statuses), flow=True):
+                raise EOFError()
+        self.assertEqual(statuses, [200])

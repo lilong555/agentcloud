@@ -18,12 +18,12 @@ LIMIT = 192
 RETIRE = 8
 # The preflight uses a distinct conversation and workspace.
 SCHEDULE = ((4, "DE"), (12, "ED"))
-PROBE = "wf901"
-INDEX_SHA = "10bea5aabc422753dc40d179932d29618e5f784f9dd90b7102de8b05642c5c14"
+PROBE = "wf902"
+INDEX_SHA = "9800215e100b2e11459c24846f3ff9ac19d028dd75c6a9cfa0a52bfa096e44ec"
 
 
 def workspace(batch, index):
-    return f"wf{100 * (batch + 5) + index}"
+    return f"wf{100 * (batch + 1) + 50 + index}"
 
 
 def windows(source, edges):
