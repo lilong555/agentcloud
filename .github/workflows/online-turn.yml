@@ -6,7 +6,7 @@ on:
     inputs:
       stage:
         type: choice
-        options: [probe, smoke, paired, coordination, varied, native, field, context]
+        options: [probe, smoke, paired, coordination, varied, native, field, context, flow]
         default: probe
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
       github.repository == 'lilong555/agentcloud' && github.ref == 'refs/heads/experiment/online-turn' &&
       (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[online-'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 105
+    timeout-minutes: 115
     services:
       postgres:
         image: postgres:18-alpine
@@ -37,7 +37,7 @@ jobs:
       GOMAXPROCS: '2'
       GOFLAGS: '-p=2'
       LIFECYCLE_KV_WHEEL_RUN_ID: '50967199893'
-      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-context]') && 'context') || (contains(github.event.head_commit.message, '[online-field]') && 'field') || (contains(github.event.head_commit.message, '[online-native]') && 'native') || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
+      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-flow]') && 'flow') || (contains(github.event.head_commit.message, '[online-context]') && 'context') || (contains(github.event.head_commit.message, '[online-field]') && 'field') || (contains(github.event.head_commit.message, '[online-native]') && 'native') || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,12 +46,12 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify Runner to Qwen4 with authenticated SSE
-        if: env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context'
+        if: env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context' && env.STAGE != 'flow'
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
       - uses: astral-sh/setup-uv@v7
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
       - name: Validate inputs and install the locked DeerFlow adapter
         if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'field'
         run: |
@@ -66,8 +66,14 @@ jobs:
         run: |
           uv run --no-project --with tiktoken==0.14.0 python -m bench.online.context_inputs
           python3 -m unittest discover -s tests/tooling -p test_online_context.py -v
+      - name: Authenticate multi-turn histories and disjoint workspaces
+        if: env.STAGE == 'flow'
+        timeout-minutes: 10
+        run: |
+          uv run --no-project --python 3.12 --with tiktoken==0.14.0 python -m bench.online.flow_inputs
+          python3 -m unittest discover -s tests/tooling -p test_online_flow.py -v
       - name: Authenticate pinned native wheel run
-        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context'
+        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -77,14 +83,14 @@ jobs:
             .head_branch=="experiment/online-turn" and .head_sha=="5646482f600242384ee4c47ae23230c9ba0e98c5"'
           python3 scripts/upstream.py --fetch dynamo
       - uses: actions/download-artifact@v4
-        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context'
+        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
         with:
           name: kv-event-wheel
           path: artifacts/kv-event-wheel
           run-id: ${{ env.LIFECYCLE_KV_WHEEL_RUN_ID }}
           github-token: ${{ github.token }}
       - name: Verify native classifier source and installed extension
-        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context'
+        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
         run: |
           python3 -m experiments.dynamo.lifecycle_kv_mocker verify-wheel --output-dir artifacts/online/wheel
           uv venv --python 3.12 .venv-dynamo
@@ -113,6 +119,12 @@ jobs:
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_CONTEXT_QWEN4 }}
         run: python3 -u -m bench.online.context_run --preflight
+      - name: Check isolated multi-turn worker on a disjoint conversation
+        if: env.STAGE == 'flow'
+        timeout-minutes: 6
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_CONTEXT_QWEN4 }}
+        run: python3 -u -m bench.online.flow_run --preflight
       - name: Prepare x86 gVisor MEMORY and two placement slots
         if: env.STAGE != 'probe'
         run: |
@@ -121,7 +133,7 @@ jobs:
           bash scripts/ci_live_prepare.sh
           python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 896
       - name: Verify turn-only release and Qwen inference against a sleeping Actor
-        if: env.STAGE != 'probe' && env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context'
+        if: env.STAGE != 'probe' && env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context' && env.STAGE != 'flow'
         timeout-minutes: 7
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
@@ -139,6 +151,12 @@ jobs:
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_CONTEXT_QWEN4 }}
         run: python3 -u -m bench.online.context_run
+      - name: Replay staggered coding sessions and natural prefix reuse
+        if: env.STAGE == 'flow'
+        timeout-minutes: 95
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_CONTEXT_QWEN4 }}
+        run: python3 -u -m bench.online.flow_run
       - name: Run whole-worker and tenant-quota native user pairs
         if: env.STAGE == 'field'
         timeout-minutes: 85

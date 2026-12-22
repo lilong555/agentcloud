@@ -121,7 +121,7 @@ def encoder():
     return module.Qwen4ChatEncoder(Segments())
 
 
-def project(messages):
+def project(messages, *, complete=False):
     """Visible plain-text and tool history only. Never execute historical commands."""
     chat = []
     for i, m in enumerate(messages):
@@ -178,6 +178,15 @@ def project(messages):
                     )
             if text.strip():
                 chat.append(dict(role="user", content=text))
+    if complete:
+        require(
+            chat
+            and chat[0]["role"] == "user"
+            and chat[-1]["role"] == "assistant"
+            and not chat[-1].get("tool_calls"),
+            "incomplete turn",
+        )
+        return chat
     require(
         chat[-1]["role"] == "user"
         and chat[-2]["role"] == "assistant"

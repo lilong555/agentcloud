@@ -120,15 +120,16 @@ def warm(stack, inputs, ledger, name, indices):
     field.reconcile(checks, ledger_rows(ledger, start))
 
 
-def bound_probe(stack, inputs, ledger):
+def bound_probe(stack, inputs, ledger, *, phases=None):
     """Measure the long non-FINAL control receipt before provisioning gVisor."""
     actor = binding("context-probe")
     code, receipt = stack.control_call("bindings", actor)
     require(code == 200 and receipt.get("inference_lease"), "native probe binding")
     start = ledger.stat().st_size
     checks = []
-    for phase in ("previous", "retire"):
-        key = PANEL[0][phase + "_sha256"]
+    if phases is None:
+        phases = [(PANEL[0][p + "_sha256"], LIMIT) for p in ("previous", "retire")]
+    for phase, (key, limit) in zip(("previous", "retire"), phases, strict=True):
         code, resp = native.request(
             stack.front,
             "/v1/chat/completions",
@@ -137,7 +138,7 @@ def bound_probe(stack, inputs, ledger):
                 messages=locator(key),
                 nvext={"token_data": inputs[key]},
                 temperature=0,
-                max_tokens=LIMIT,
+                max_tokens=limit,
             ),
             headers=inference_headers(receipt, phase == "retire"),
             timeout=420,

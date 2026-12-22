@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from bench.online import live
-from bench.online import context_inputs
+from bench.online import context_inputs, flow_inputs
 from bench.online.live import require, save
 from bench.online.native_worker import (
     LIMIT,
@@ -30,8 +30,10 @@ from runtime.client import CloudError
 
 @contextmanager
 def frontend(folder, capacity, private, original_ids):
-    long_context = original_ids == context_inputs.PROTOCOL
-    if long_context:
+    long_context = original_ids in (context_inputs.PROTOCOL, flow_inputs.PROTOCOL)
+    if original_ids == flow_inputs.PROTOCOL:
+        inputs = flow_inputs.Inventory()
+    elif long_context:
         inputs = {k: v["ids"] for k, v in context_inputs.load().items()}
     else:
         inputs = read_ids(original_ids, capacity in (FULL_CAPACITY, QUOTA))

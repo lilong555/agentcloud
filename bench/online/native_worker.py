@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 from bench.online.qwen import MODEL, credentials
-from bench.online import context_inputs
+from bench.online import context_inputs, flow_inputs
 from bench.online.workloads import COUNTS, FIXED, TOOLS, digest, messages, sequence
 
 PANEL = (("he-0", 0), ("he-0", 1), ("he-1", 0), ("he-2", 0))
@@ -101,29 +101,39 @@ async def serve(model_path, ledger, capacity):
 
     base, key = credentials()
     raw = os.environ.pop("AGENTCLOUD_ONLINE_IDS")
-    long_context = raw == context_inputs.PROTOCOL
+    flow = raw == flow_inputs.PROTOCOL
+    long_context = raw == context_inputs.PROTOCOL or flow
     field = capacity in (FULL_CAPACITY, QUOTA) or long_context
     limit = FIELD_LIMIT if field else LIMIT
-    if long_context:
+    if flow:
+        inventory = flow_inputs.Inventory()
+    elif long_context:
         reviewed = context_inputs.load()
         ids = {k: v["ids"] for k, v in reviewed.items()}
         inputs = {k: context_inputs.body(v["messages"]) for k, v in reviewed.items()}
     else:
         ids = read_ids(raw, field)
         inputs = prompts(field)
-    registry = {tuple(v): k for k, v in ids.items()}
+    if not flow:
+        registry = {tuple(v): k for k, v in ids.items()}
 
     async def generate(request, context):
         # This worker recognizes exact token sequences only. Never forward
         # caller headers, model options, leases, or arbitrary text to the NPU.
-        prompt = registry.get(tuple(request["token_ids"]))
-        if not prompt or request["stop_conditions"]["max_tokens"] != limit:
-            raise ValueError("unreviewed request")
+        requested = request["stop_conditions"]["max_tokens"]
+        if flow:
+            prompt, chat = inventory.resolve(list(request["token_ids"]), requested)
+        else:
+            prompt = registry.get(tuple(request["token_ids"]))
+            if not prompt or requested != limit:
+                raise ValueError("unreviewed request")
+            chat = inputs[prompt]
+        expected = len(request["token_ids"])
         payload = dict(
-            **inputs[prompt],
+            **chat,
             model=MODEL,
             temperature=0,
-            max_tokens=limit,
+            max_tokens=requested,
             reasoning_effort="none",
             stream=True,
             stream_options={"include_usage": True},
@@ -169,24 +179,34 @@ async def serve(model_path, ledger, capacity):
             and (finish in {"stop", "length"} or (field and finish == "tool_calls"))
             and text
             and usage
-            and usage["prompt_tokens"] == len(ids[prompt])
+            and usage["prompt_tokens"] == expected
             and usage["completion_tokens"] == count
-            and 0 < count <= limit
+            and 0 < count <= requested
         ):
             raise ValueError(
-                f"upstream stream mismatch done={done} finish={finish} count={count}"
+                f"upstream stream mismatch done={done} finish={finish} count={count} "
+                f"expected={expected} actual={(usage or {}).get('prompt_tokens')} text={bool(text)}"
             )
         with ledger.open("a") as out:
             print(
                 json.dumps(
                     dict(
                         prompt_sha256=prompt,
-                        prompt=len(ids[prompt]),
+                        prompt=expected,
                         output=count,
                         text_sha256=text_hash(text),
                         finish="stop" if finish == "tool_calls" else finish,
                         raw_finish=finish,
                         first_kind=first_kind,
+                        **(
+                            {
+                                "cached": (
+                                    usage.get("prompt_tokens_details") or {}
+                                ).get("cached_tokens")
+                            }
+                            if flow
+                            else {}
+                        ),
                     )
                 ),
                 file=out,

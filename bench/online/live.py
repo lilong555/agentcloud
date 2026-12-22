@@ -339,14 +339,14 @@ def create(c, sid, *, queued_inference=False, group=""):
     return wait_state(c, sid, {"RUNNING"})
 
 
-def resume(c, sid, s):
+def resume(c, sid, s, *, timeout=120):
     if s["state"] == "SUSPENDED":
         c.call(
             "POST",
             c.path(sid) + "/return-demand",
             dict(operation_id="back-" + str(s["epoch"]), expected_epoch=s["epoch"]),
         )
-        ready = wait_state(c, sid, {"RUNNING"})
+        ready = wait_state(c, sid, {"RUNNING"}, timeout=timeout)
         require(
             ready["epoch"] == s["epoch"] + 1
             and ready["actual_fidelity"] == "MEMORY"
