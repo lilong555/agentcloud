@@ -1,5 +1,7 @@
 # 多用户在线会话中的原生准入反馈
 
+[128K 编程会话实测](ONLINE_CONTEXT.md)单独报告长上下文的整机容量、沙箱排队及用户回访结果。本文实机组使用 32K 服务，文末另列 TraceLab 模拟。
+
 **按当前整机容量运行，48 对用户请求中，0 对出现可归因于解除逻辑排队的秒级收益。** 在相同八用户工作流上施加 10,240 Token 配额后，32 对中有 8 对（25.0%）同时缩短至少 1 秒准入等待和首片段延迟，1 对（3.1%）反向变慢。收益集中在预算确实阻挡了回访的时段。
 
 [实机运行 50978408812](https://github.com/lilong555/agentcloud/actions/runs/50978408812) · [冻结方案与运行代码](https://github.com/lilong555/agentcloud/commit/62e721725dcbfafdc2d7135489804e123b61e383) · [470 对请求明细](evidence/online-turn/field-50978408812/pairs.csv) · [12 批指标和服务计数](evidence/online-turn/field-50978408812/summary.json) · [原生联动机制](ONLINE_NATIVE.md)
