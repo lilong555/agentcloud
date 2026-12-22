@@ -1,5 +1,7 @@
 # 128K 编程会话中的沙箱状态反馈
 
+[持续到达与多步工具回放](ONLINE_FLOW.md)使用独立工作区、真实会话内回访间隔和自然前缀复用。下文记录整批预热条件下的独立对照。
+
 **16 会话下，沙箱状态反馈在两个执行顺序中都消除了同一条上轮末次推理的约 10 秒逻辑排队，回放窗口吞吐提高 3.48%。用户回访首段延迟没有改善。** 两档合计 48 对回访，独立组和联动组的回访准入等待都低于 4 毫秒。实测收益集中在多个会话已完成推理、仍在等沙箱的阶段。
 
 [实机运行 51007968547](https://github.com/lilong555/agentcloud/actions/runs/51007968547) · [实验提交](https://github.com/lilong555/agentcloud/commit/7af928a8a6a3316bc7da657ca6737a897d9963b0) · [48 对回访](evidence/online-turn/context-51007968547/pairs.csv) · [分批指标与服务端对账](evidence/online-turn/context-51007968547/summary.json) · [短上下文和小配额实验](ONLINE_FIELD.md)

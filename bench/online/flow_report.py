@@ -309,6 +309,25 @@ def compare(rows):
         }
         out["same_output"] = sum(x["D_response"] == x["E_response"] for x in section)
         out["same_first_kind"] = sum(x["D_kind"] == x["E_kind"] for x in section)
+        # Descriptive slices only. Selection on the D outcome is not a
+        # prospective test and cannot replace the full paired denominator.
+        queued = [x for x in section if x["D_admission"] >= field_report.THRESHOLD]
+        if queued:
+            peers = [x["D_waiting_for_first_slot"] for x in queued]
+            out["queued_in_D"] = dict(
+                ttft=field_report.effects([(x["D_ttft"], x["E_ttft"]) for x in queued]),
+                still_queued_in_E=sum(
+                    x["E_admission"] >= field_report.THRESHOLD for x in queued
+                ),
+                same_kind=sum(x["D_kind"] == x["E_kind"] for x in queued),
+                D_completed_before_actor_range=[min(peers), max(peers)],
+            )
+        content = [
+            (x["D_ttft"], x["E_ttft"])
+            for x in section
+            if x["D_kind"] == x["E_kind"] == "content"
+        ]
+        out["paired_content"] = field_report.effects(content) if content else None
         for arm in "DE":
             out[arm] = dict(
                 queue_100ms=sum(x[arm + "_admission"] >= 0.1 for x in section),
@@ -437,6 +456,10 @@ def check_batch(root, trial, index, ledger, samples, attempts):
         ordinary_calls_per_s=len(ordinary) / elapsed,
         session_mean_s=mean(tm),
         session_p95_s=p95(tm),
+        last_window=max(tasks, key=lambda t: t["completed"])["task"],
+        initial_queued=sum(
+            t["requests"][0]["actor"] == "WAITING_CAPACITY" for t in tasks
+        ),
         active_mean_s=mean(net),
         active_p95_s=p95(net),
         initial_trigger_max_error_s=max(t["create_sent"] - t["start"] for t in tasks),
@@ -466,6 +489,13 @@ def check_batch(root, trial, index, ledger, samples, attempts):
         terminal=sum(event["id"] == "terminal" for event in life),
         idle_unavailable=sum(bool(s.get("unavailable")) for s in snapshots),
         idle_present=len(observed),
+        idle_states=dict(Counter(str(s["state"]) for s in observed)),
+        absent_gaps_s=[
+            b["gap"]
+            for t in tasks
+            for a, b in zip(t["turns"], t["turns"][1:])
+            if a["snapshot"].get("program_present") is False
+        ],
         idle_discount=sum(
             s["logical_budget_tokens"] < s["baseline_tokens"] for s in observed
         ),

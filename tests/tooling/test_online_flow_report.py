@@ -24,6 +24,7 @@ class PairTests(unittest.TestCase):
                     finish="stop",
                     waiting=False,
                     inflight_peers=0,
+                    waiting_for_first_slot=2,
                 )
                 r.update({arm + "_" + k: v for k, v in values.items()})
             return dict(r, prompt=100)
@@ -33,6 +34,11 @@ class PairTests(unittest.TestCase):
         )
         self.assertEqual(summary["users"]["ttft"]["n"], 2)
         self.assertEqual(summary["ordinary"]["D"]["queue_100ms"], 1)
+        self.assertEqual(
+            summary["users"]["queued_in_D"]["D_completed_before_actor_range"], [2, 2]
+        )
+        self.assertEqual(summary["users"]["queued_in_D"]["still_queued_in_E"], 0)
+        self.assertEqual(summary["users"]["paired_content"]["n"], 2)
         self.assertEqual(summary["return"]["D"]["queue_100ms"], 0)
         self.assertAlmostEqual(summary["users"]["D"]["total_rust_wait_s"], 0.19)
         self.assertEqual(summary["initial"]["E"]["responses"], {"content": 1})
