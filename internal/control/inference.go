@@ -104,6 +104,7 @@ func (c *Controller) submitWithContext(ctx context.Context, tenant, id, logicalI
 		s.Autonomous.ReturnDemand = false
 	}
 	s.DynamoFinalized = false
+	s.DynamoFinalizedEpoch = 0
 	s.DynamoFinalizedSnapshot = nil
 	c.state.Requests[key(tenant, logicalID)] = r
 	if c.v2Scheduler() && boundarySafe(s) {

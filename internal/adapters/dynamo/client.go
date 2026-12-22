@@ -133,6 +133,26 @@ func NewClient(baseURL, token string, client *http.Client) (*Client, error) {
 	return &Client{baseURL: strings.TrimRight(baseURL, "/"), token: token, http: &copyClient, generations: map[bindingIdentity]registration{}}, nil
 }
 
+// MatchesFrontend limits lease-bearing online inference to the configured
+// Dynamo host. Control and OpenAI listeners normally use different ports.
+func (c *Client) MatchesFrontend(raw string) bool {
+	if c == nil {
+		return false
+	}
+	control, err := url.Parse(c.baseURL)
+	front, parseErr := url.Parse(raw)
+	if err != nil || parseErr != nil || front.Hostname() == "" ||
+		front.Scheme != control.Scheme || !strings.EqualFold(front.Hostname(), control.Hostname()) ||
+		front.User != nil || front.RawQuery != "" || front.Fragment != "" {
+		return false
+	}
+	switch strings.TrimSuffix(front.EscapedPath(), "/") {
+	case "", "/v1", "/v1/chat/completions":
+		return true
+	}
+	return false
+}
+
 func (c *Client) call(ctx context.Context, method, path string, body any, response any) (err error) {
 	ctx, span := observability.Start(ctx, "dynamo.control "+method+" "+path, trace.SpanKindClient)
 	defer func() { observability.Finish(span, err) }()

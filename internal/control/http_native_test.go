@@ -110,4 +110,14 @@ func TestHTTPNativeReceiptExposesBindingGenerationAndRetainsFinalSnapshot(t *tes
 	if len(final) != 2 || final["binding"] != nil || final["binding_generation"] != nil || nativeCalls.Load() != before {
 		t.Fatalf("final receipt: %+v; native calls %d -> %d", final, before, nativeCalls.Load())
 	}
+	for _, action := range []string{"suspend", "resume"} {
+		if _, _, err := c.Lifecycle(context.Background(), "tenant-a", "native-session", action, LifecycleRequest{OperationID: action, ExpectedEpoch: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(http.MethodPost, "finalize")
+	final = call(http.MethodGet, "native")
+	if string(final["epoch"]) != "1" || nativeCalls.Load() != before {
+		t.Fatal("Actor-only resume recreated a retired binding or relabeled its final snapshot")
+	}
 }

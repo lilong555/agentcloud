@@ -254,6 +254,9 @@ func (c *Controller) Handler() http.Handler {
 			return problem(503, "native_observation_unavailable", err.Error())
 		}
 		result := map[string]any{"epoch": s.Epoch, "snapshot": receipt.Snapshot}
+		if s.DynamoFinalized && s.DynamoFinalizedEpoch != 0 {
+			result["epoch"] = s.DynamoFinalizedEpoch
+		}
 		if receipt.Binding.SourceID != "" {
 			result["binding"] = receipt.Binding
 		}

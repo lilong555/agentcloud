@@ -95,7 +95,7 @@ def inference_headers(receipt,final=False):
 
 class Stack:
     def __init__(self,args,logdir):self.args=args;self.logdir=logdir;self.processes=[];self.files=[];self.commands=[];self.generations={}
-    def start(self):
+    def start(self, worker_factory=None):
         self.runtime_dir=Path(getattr(self.args,'runtime_dir',RUNTIME))
         model,self.token=prepare(self.args.control_port,self.runtime_dir,getattr(self.args,'max_model_len',8192),getattr(self.args,'tenants',1),getattr(self.args,'max_sessions',10000))
         self.tenant_tokens=json.loads((self.runtime_dir/'tenant-tokens.json').read_text())
@@ -106,13 +106,14 @@ class Stack:
         frontend=[str(PYTHON),'-m','dynamo.frontend','--http-host','127.0.0.1','--http-port',str(self.args.port),'--router-mode','kv','--router-policy-config',str(self.runtime_dir/'thunderagent.yaml'),'--kv-cache-block-size','16',*common]
         mocker=[str(PYTHON),'-m','dynamo.mocker','--model-path',str(model),'--model-name','agentcloud-tiny','--block-size','16','--num-gpu-blocks-override',str(getattr(self.args,'num_gpu_blocks',64)),'--max-model-len',str(getattr(self.args,'max_model_len',8192)),'--kv-bytes-per-token','512','--num-workers',str(getattr(self.args,'num_workers',1)),'--speedup-ratio',str(getattr(self.args,'speedup_ratio',1)),*common]
         self.logdir.mkdir(parents=True,exist_ok=True)
-        for name,command in [('frontend',frontend),('mocker',mocker)]:
+        worker = worker_factory(model, env) if worker_factory else ('mocker', mocker, env)
+        for name,command,process_env in [('frontend',frontend,env), worker]:
             if os.environ.get('AGENTCLOUD_NATIVE_GDB')==name:
                 command=['gdb','--batch','--return-child-result','-ex','set pagination off','-ex','run',
                     '-ex','info registers','-ex','x/12i $pc-24','-ex','info sharedlibrary',
                     '-ex','thread apply all bt','--args',*command]
             out=(self.logdir/(name+'.log')).open('w');self.files.append(out)
-            current=env.copy()
+            current=process_env.copy()
             if name=='frontend':current['DYN_EXECUTION_CONTROL_CONFIG']=str(self.runtime_dir/'control.json')
             else:current.pop('DYN_EXECUTION_CONTROL_CONFIG',None)
             p=subprocess.Popen(command,cwd=UPSTREAM,env=current,stdout=out,stderr=subprocess.STDOUT,start_new_session=True);self.processes.append(p);self.commands.append({'name':name,'command':command,'pid':p.pid})

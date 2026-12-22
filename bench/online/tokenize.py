@@ -1,4 +1,4 @@
-"""Read public requests on stdin and emit only their Qwen chat-template token counts."""
+"""Read reviewed requests on stdin. Native replay also accepts exact input IDs."""
 
 import json
 import sys
@@ -23,7 +23,10 @@ def main():
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
             req, timeout=15
         ) as r:
-            counts[digest] = json.load(r)["count"]
+            result = json.load(r)
+            counts[digest] = (
+                result["tokens"] if "--ids" in sys.argv else result["count"]
+            )
     print(json.dumps(counts, indent=2, sort_keys=True))
 
 

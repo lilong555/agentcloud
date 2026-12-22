@@ -29,6 +29,28 @@ func (c *Controller) turnQuietLocked(s *Session) bool {
 	return true
 }
 
+func (c *Controller) hasModelReceiptLocked(s *Session) bool {
+	for _, r := range c.state.Requests {
+		if r.TenantID == s.TenantID && r.SessionID == s.SessionID && r.Status == "COMPLETED" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) activeTurnWindowLocked(s *Session, now time.Time) *IdleWindow {
+	if s.IdleSince.IsZero() || !c.turnQuietLocked(s) {
+		return nil
+	}
+	for _, w := range s.IdleWindows {
+		if w.Epoch == s.Epoch && w.FinishedAt == nil && w.StartedAt.Equal(s.IdleSince) &&
+			now.Before(w.ExpiresAt) && !w.StartedAt.After(now) {
+			return w
+		}
+	}
+	return nil
+}
+
 func (c *Controller) turnCandidateLocked(now time.Time) (turnCandidate, bool) {
 	var oldest turnCandidate
 	pressure := false
@@ -36,14 +58,7 @@ func (c *Controller) turnCandidateLocked(now time.Time) (turnCandidate, bool) {
 		if d := activeAdmission(s); d != nil && d.Status == "WAITING_CAPACITY" && !d.WakePending {
 			pressure = true
 		}
-		if s.IdleSince.IsZero() || !c.turnQuietLocked(s) {
-			continue
-		}
-		for _, w := range s.IdleWindows {
-			if w.Epoch != s.Epoch || w.FinishedAt != nil || !w.StartedAt.Equal(s.IdleSince) ||
-				!now.Before(w.ExpiresAt) || w.StartedAt.After(now) {
-				continue
-			}
+		if w := c.activeTurnWindowLocked(s, now); w != nil {
 			if oldest.window == "" || w.StartedAt.Before(oldest.since) ||
 				(w.StartedAt.Equal(oldest.since) && k < key(oldest.tenant, oldest.session)) {
 				oldest = turnCandidate{s.TenantID, s.SessionID, w.OperationID, "ttl", s.Epoch, w.StartedAt}
@@ -83,7 +98,7 @@ func (c *Controller) initialInferenceLocked(s *Session, claim *ModelRequest) boo
 	// A rejected Create can have no Actor yet. A rejected Resume must
 	// still point to the same verified, unassigned initial Actor.
 	if d.InitialActor == nil {
-		if s.ActorUID != "" || s.Actor.UID != "" {
+		if c.cfg.Signals != nil || s.ActorUID != "" || s.Actor.UID != "" {
 			return false
 		}
 	} else if s.ActorUID != s.Actor.UID || !initialActorMatches(s, *d.InitialActor) || d.InitialActor.AssignedWorker != "" {
@@ -131,6 +146,7 @@ func (c *Controller) turnIdleLoop() {
 func (c *Controller) detachedInference(s *Session) bool {
 	m := s.Manifest
 	return c.cfg.DetachedInference && s.Mode == "external" && s.State == "SUSPENDED" &&
+		(c.cfg.Signals == nil || (s.ActorUID != "" && s.ActorUID == s.Actor.UID)) &&
 		s.Gate == "CLOSED" && !pendingAdmission(s) && s.ActiveTools == 0 && unknownTools(s) == nil &&
 		m != nil && m.State == "COMMITTED" && m.ActorUID == s.Actor.UID && m.Epoch == s.Epoch &&
 		m.SnapshotUUID == s.Actor.SnapshotUUID && m.SnapshotGeneration == s.Actor.SnapshotGeneration &&

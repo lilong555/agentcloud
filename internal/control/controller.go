@@ -166,8 +166,16 @@ func New(ctx context.Context, cfg Config) (*Controller, error) {
 	if cfg.TurnTTLOnly && cfg.TurnIdleTTL == 0 {
 		return nil, errors.New("turn TTL only requires a positive idle timeout")
 	}
-	if (cfg.DetachedInference || cfg.InitialQueuedInference) && (cfg.EnableAutonomousScheduler || cfg.Signals != nil) {
-		return nil, errors.New("detached external inference requires an independent model endpoint")
+	if cfg.DetachedInference || cfg.InitialQueuedInference {
+		if cfg.EnableAutonomousScheduler {
+			return nil, errors.New("external inference requires the autonomous scheduler to be disabled")
+		}
+		if cfg.Signals != nil {
+			bridge, ok := cfg.Signals.(*DynamoBridge)
+			if !ok || !bridge.matchesFrontend(cfg.ModelURL) {
+				return nil, errors.New("online feedback requires a matching native Dynamo frontend and control host")
+			}
+		}
 	}
 	if cfg.SchedulerShadow && (!cfg.EnableExperimentControls || !cfg.EnableAutonomousScheduler) {
 		return nil, errors.New("scheduler shadow requires experiment controls and autonomous scheduler")
@@ -1045,9 +1053,17 @@ func (c *Controller) signalContext(parent context.Context, session *Session, sta
 	}
 	c.lock()
 	live := c.state.Sessions[key(session.TenantID, session.SessionID)]
-	if live == nil || live.AblationGroup != "" && live.AblationGroup != "E" {
+	if live == nil || live.DynamoFinalized || live.AblationGroup != "" && live.AblationGroup != "E" {
 		c.mu.Unlock()
 		return
+	}
+	// An Actor can do work without ever running a model. Do not create
+	// native registrations from heartbeats before the first model receipt.
+	if _, native := c.cfg.Signals.(*DynamoBridge); native && c.cfg.TurnIdleTTL > 0 && live.Mode == "external" {
+		if live.Actor.UID == "" || live.Actor.UID != live.ActorUID || !c.hasModelReceiptLocked(live) {
+			c.mu.Unlock()
+			return
+		}
 	}
 	// Derive the state under the lock so a delayed completion cannot overwrite a newer lifecycle.
 	switch live.State {
@@ -1060,6 +1076,8 @@ func (c *Controller) signalContext(parent context.Context, session *Session, sta
 	default:
 		if live.ActiveTools > 0 {
 			state = "HEAVY_TOOL"
+		} else if c.cfg.TurnIdleTTL > 0 && c.activeTurnWindowLocked(live, time.Now()) != nil {
+			state = "PARKED"
 		} else {
 			state = "RUNNING_FAST"
 		}

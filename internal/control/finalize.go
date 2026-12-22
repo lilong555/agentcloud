@@ -54,7 +54,7 @@ func (c *Controller) FinalizeDynamo(ctx context.Context, tenant, id string) (dyn
 
 func (c *Controller) recordFinalizationLocked(snapshot *Session, receipt dynamo.FinalizeReceipt, completedID string) {
 	s := c.state.Sessions[key(snapshot.TenantID, snapshot.SessionID)]
-	if s == nil || s.Epoch != snapshot.Epoch {
+	if s == nil || s.Epoch != snapshot.Epoch || s.DynamoFinalized {
 		return
 	}
 	for _, r := range c.state.Requests {

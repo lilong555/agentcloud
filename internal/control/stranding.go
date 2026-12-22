@@ -139,7 +139,14 @@ func (c *Controller) ObserveIdle(ctx context.Context, tenant, id string, input I
 	}
 	ctx = c.operationContext(ctx, tenant, id, input.OperationID)
 	c.lock()
-	defer c.mu.Unlock()
+	var notify *Session
+	defer func() {
+		c.mu.Unlock()
+		if notify != nil {
+			defer c.operations.Done()
+			c.signalContext(ctx, notify, "")
+		}
+	}()
 	if err := c.ready(); err != nil {
 		return nil, err
 	}
@@ -200,6 +207,10 @@ func (c *Controller) ObserveIdle(ctx context.Context, tenant, id string, input I
 	c.event(s, "idle."+input.Phase, input.OperationID)
 	if err := c.persistContext(ctx); err != nil {
 		return nil, err
+	}
+	if c.cfg.TurnIdleTTL > 0 && c.cfg.Signals != nil {
+		c.operations.Add(1)
+		notify = copyValue(s)
 	}
 	return copyValue(window), nil
 }

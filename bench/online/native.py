@@ -1,0 +1,386 @@
+"""Pair native ThunderAgent with and without authenticated online Actor feedback."""
+
+from argparse import Namespace
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+import time
+
+from bench.online import live
+from bench.online.live import require, save
+from bench.online.native_worker import LIMIT, VOCAB, IDS_SHA, verified_ids, text_hash
+from bench.online.qwen import MODEL
+from bench.online.workloads import digest, messages
+from experiments.dynamo.native_mocker import Stack, PYTHON, ROOT, request
+from runtime.client import CloudError
+
+
+@contextmanager
+def frontend(folder):
+    private = os.environ.pop("AGENTCLOUD_ONLINE_QWEN4")
+    original_ids = os.environ.pop("AGENTCLOUD_ONLINE_IDS")
+    inputs = verified_ids(json.loads(original_ids))
+    folder.mkdir(parents=True, exist_ok=True)
+    ledger = (folder / "upstream.jsonl").resolve()
+    ledger.write_text("")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        stack = Stack(Namespace(port=18080, control_port=18081, runtime_dir=path), path)
+
+        def worker(model, env):
+            # Both directions bypass the bootstrap tokenizer. Dynamo validates
+            # nvext.token_data against this bound and receives predecoded text.
+            cfg = json.loads((model / "config.json").read_text())
+            save(model / "config.json", dict(cfg, vocab_size=VOCAB))
+            policy = path / "thunderagent.yaml"
+            policy.write_text(
+                policy.read_text().replace(
+                    "acting_decay_tau_seconds: 100.0", "acting_decay_tau_seconds: 1.0"
+                )
+            )
+            env = dict(
+                env,
+                PYTHONPATH=str(ROOT) + os.pathsep + env["PYTHONPATH"],
+                AGENTCLOUD_ONLINE_QWEN4=private,
+                AGENTCLOUD_ONLINE_IDS=original_ids,
+            )
+            env.pop("AGENTCLOUD_DYNAMO_TOKEN", None)
+            return (
+                "worker",
+                [
+                    str(PYTHON),
+                    "-u",
+                    "-m",
+                    "bench.online.native_worker",
+                    str(model),
+                    str(ledger),
+                ],
+                env,
+            )
+
+        try:
+            os.environ["AGENTCLOUD_DYNAMO_TOKEN"] = secrets.token_hex(32)
+            stack.start(worker)
+            os.environ.pop("AGENTCLOUD_DYNAMO_TOKEN")
+            status, caps = stack.control_call("capabilities")
+            require(
+                status == 200
+                and all(
+                    caps[k]
+                    for k in (
+                        "trusted_bindings",
+                        "native_frontend",
+                        "admission_history",
+                        "execution_feedback",
+                        "binding_finalization",
+                    )
+                )
+                and caps["classifier_count"] == 1
+                and caps["active_bindings"] == 0,
+                "classifier readiness",
+            )
+            print("Native classifier and restricted Qwen worker ready", flush=True)
+            yield stack, inputs, ledger
+        except Exception:
+            # Never upload worker logs, control receipts, private endpoints or credentials.
+            for file in path.glob("*.log"):
+                for line in file.read_text(errors="replace").splitlines()[-60:]:
+                    if line.strip().startswith(
+                        (
+                            "KeyError:",
+                            "ValueError:",
+                            "TypeError:",
+                            "ModuleNotFoundError:",
+                            "ImportError:",
+                            "AttributeError:",
+                            "RuntimeError:",
+                        )
+                    ):
+                        if not any(
+                            x in line.lower()
+                            for x in (
+                                "http://",
+                                "https://",
+                                "lease",
+                                "bearer",
+                                "credential",
+                                "secret",
+                            )
+                        ):
+                            print(file.stem, line[:180])
+            raise
+        finally:
+            os.environ.pop("AGENTCLOUD_DYNAMO_TOKEN", None)
+            stack.close()
+
+
+def match_stream(ledger, index, key, content, row):
+    entries = [json.loads(line) for line in ledger.read_text().splitlines()]
+    require(len(entries) == index + 1, "one upstream call per inference")
+    upstream = entries[index]
+    require(
+        upstream["prompt_sha256"] == key
+        and upstream["text_sha256"] == text_hash(content)
+        and all(upstream[k] == row[k] for k in ("prompt", "output", "finish")),
+        "Qwen/Dynamo stream mismatch",
+    )
+
+
+def preflight(stack, inputs, ledger):
+    msgs = messages("he-0", 0)
+    key = digest("he-0", msgs)
+    code, result = request(
+        stack.front,
+        "/v1/chat/completions",
+        dict(
+            model=MODEL,
+            messages=msgs,
+            nvext={"token_data": inputs[key]},
+            max_tokens=LIMIT,
+            temperature=0,
+        ),
+        headers={
+            "X-Dynamo-Session-ID": "online-probe",
+            "X-Dynamo-Session-Final": "true",
+        },
+        timeout=95,
+    )
+    require(code == 200, f"frontend HTTP {code}")
+    choice = result["choices"][0]
+    usage = result["usage"]
+    match_stream(
+        ledger,
+        0,
+        key,
+        choice["message"]["content"],
+        dict(
+            prompt=usage["prompt_tokens"],
+            output=usage["completion_tokens"],
+            finish=choice["finish_reason"],
+        ),
+    )
+    print("Dynamo to Qwen token and content checks passed", flush=True)
+
+
+def native(c, sid):
+    return c.call("GET", c.path(sid) + "/native")
+
+
+def verify_budget(snapshot, state, multiplier):
+    base = snapshot["baseline_tokens"]
+    return (
+        snapshot["program_present"]
+        and snapshot["phase"] == "Acting"
+        and base
+        and not snapshot.get("session_active_requests")
+        and snapshot["state"] == state
+        and snapshot["fresh"] == bool(state)
+        and (snapshot["sequence"] > 0) == bool(state)
+        and (
+            snapshot["execution_multiplier"] == multiplier if state else multiplier == 1
+        )
+        and snapshot["logical_budget_tokens"] == int(base * multiplier)
+    )
+
+
+def observe(c, actor, report, label, state, multiplier):
+    if report["group"] == "D":
+        state, multiplier = None, 1.0
+    deadline = time.monotonic() + 7
+    while True:
+        receipt = native(c, actor["session_id"])
+        snapshot = receipt["snapshot"]
+        binding = receipt["binding"]
+        require(
+            binding["actor_uid"] == actor["actor_uid"]
+            and binding["epoch"] == actor["epoch"]
+            and binding["session_id"] == actor["session_id"]
+            and receipt["binding_generation"],
+            "native binding",
+        )
+        if verify_budget(snapshot, state, multiplier):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{label}: phase={snapshot['phase']} state={snapshot['state']} weight={snapshot['execution_multiplier']} budget={snapshot['logical_budget_tokens']}"
+            )
+        time.sleep(0.06)
+    report["states"][label] = {
+        k: snapshot[k]
+        for k in (
+            "state",
+            "sequence",
+            "fresh",
+            "phase",
+            "baseline_tokens",
+            "logical_budget_tokens",
+            "execution_multiplier",
+        )
+    }
+    print(report["group"], label, report["states"][label], flush=True)
+    return receipt["binding_generation"]
+
+
+def call_model(c, actor, source, turn, terminal, inputs, ledger, previous, report):
+    sid, epoch = actor["session_id"], actor["epoch"]
+    msgs = messages(source, turn)
+    key = digest(source, msgs)
+    output = []
+    row = live.invoke(
+        c,
+        sid,
+        epoch,
+        sid + "-" + source + "-" + str(turn),
+        msgs,
+        LIMIT,
+        capture=output,
+        token_ids=inputs[key],
+        terminal=terminal,
+    )
+    match_stream(ledger, previous + len(report["calls"]), key, output[0], row)
+    snap = native(c, sid)["snapshot"]
+    matches = [
+        x
+        for x in snap.get("admission_history", [])
+        if x["client_request_id"] == row["attempt"]
+    ]
+    require(
+        len(matches) == 1 and matches[0]["wait_ms"] >= 0,
+        "missing or repeated Rust admission",
+    )
+    if terminal:
+        current = c.session(sid)
+        require(
+            current.get("dynamo_finalized_epoch") == epoch
+            and current["dynamo_finalized"]
+            and not snap["program_present"]
+            and not snap.get("session_active_requests")
+            and snap["final_events"] > 0,
+            "native FINAL",
+        )
+    report["calls"].append(
+        dict(
+            **row,
+            source=source,
+            turn=turn,
+            terminal=terminal,
+            admission_ms=matches[0]["wait_ms"],
+            epoch=epoch,
+            submitted_in=actor["state"],
+        )
+    )
+    print(
+        report["group"],
+        source,
+        turn,
+        actor["state"],
+        "matched admission and stream",
+        flush=True,
+    )
+
+
+def trial(stack, inputs, ledger, group, previous, folder):
+    report = dict(group=group, states={}, calls=[])
+    sid = "online-" + secrets.token_hex(4)
+    peer, other = sid + "-peer", sid + "-other"
+    with live.coordinator(folder, True, queued_inference=True, native=stack) as c:
+        actor = live.create(c, sid, group=group)
+        before = live.memory(c, sid, 1, True)
+        live.create(c, other, group=group)
+        call_model(c, actor, "he-0", 0, False, inputs, ledger, previous, report)
+        generation = observe(c, actor, report, "running", "RUNNING_FAST", 1)
+        live.idle(c, sid, 1, "START", sid + "-turn")
+        observe(c, actor, report, "idle", "PARKED", 0.1)
+        # This real third admission on two slots drives the pressure reclaim.
+        waiting = live.create(c, peer, group=group, queued_inference=True)
+        call_model(c, waiting, "he-1", 0, True, inputs, ledger, previous, report)
+        admitted = live.wait_state(c, peer, {"RUNNING"})
+        demand = admitted["admissions"]["initial"]
+        require(demand["attempt_count"] >= 2, "missing real capacity rejection")
+        report["queue"] = dict(
+            attempts=demand["attempt_count"],
+            ready=live.stamp(demand["ready_at"]),
+            dispatched_before_ready=report["calls"][-1]["sent"]
+            < live.stamp(demand["ready_at"]),
+        )
+        sleeping = live.wait_state(c, sid, {"SUSPENDED"})
+        require(
+            sleeping["manifest"]["fidelity"] == "MEMORY"
+            and any(k.startswith("turn-pressure-") for k in sleeping["lifecycle"]),
+            "pressure MEMORY",
+        )
+        observe(c, sleeping, report, "suspended", "SUSPENDED", 0)
+        live.idle(c, sid, 1, "END", sid + "-turn")
+        call_model(c, sleeping, "he-0", 1, False, inputs, ledger, previous, report)
+        require(c.session(sid)["state"] == "SUSPENDED", "inference woke Actor")
+        observe(c, sleeping, report, "detached", "SUSPENDED", 0)
+        c.lifecycle(peer, "suspend", 1, "peer-complete")
+        try:
+            c.tool(sid, 1, "blocked", "file_write", path="closed", content="denied")
+        except CloudError as exc:
+            require(exc.code == "admission_closed", "tool fence")
+        else:
+            raise RuntimeError("sleeping write accepted")
+        ready = live.wait_state(c, sid, {"RUNNING"})
+        require(
+            ready["epoch"] == 2
+            and ready["actor_uid"] == actor["actor_uid"]
+            and ready["actual_fidelity"] == "MEMORY"
+            and "blocked" not in ready["tools"]
+            and live.memory(c, sid, 2) == before,
+            "restored RAM or identity mismatch",
+        )
+        report.update(ram_match=True, write_fenced=True)
+        if group == "E":
+            restored = observe(c, ready, report, "restored", "RUNNING_FAST", 1)
+            require(restored != generation, "epoch did not rotate native generation")
+        call_model(c, ready, "he-2", 0, True, inputs, ledger, previous, report)
+        for item, epoch in ((sid, 2), (other, 1)):
+            c.lifecycle(item, "suspend", epoch, "done")
+        # Check after at least one Coordinator refresh of the finalized sessions.
+        time.sleep(2.2)
+        status, caps = stack.control_call("capabilities")
+        require(status == 200 and caps["active_bindings"] == 0, "unretired bindings")
+        report["active_bindings"] = caps["active_bindings"]
+    save(folder / "trial.json", report)
+    return report
+
+
+def main():
+    check = sys.argv[1:] == ["--preflight"]
+    folder = live.OUT / ("native-preflight" if check else "native")
+    with frontend(folder) as (stack, inputs, ledger):
+        if check:
+            preflight(stack, inputs, ledger)
+            return
+        trials = []
+        for group in ("D", "E"):
+            trials.append(
+                trial(
+                    stack,
+                    inputs,
+                    ledger,
+                    group,
+                    sum(len(t["calls"]) for t in trials),
+                    folder / group,
+                )
+            )
+    save(
+        folder / "summary.json",
+        dict(
+            model=MODEL,
+            input_ids_sha256=IDS_SHA,
+            wheel_run=os.environ["LIFECYCLE_KV_WHEEL_RUN_ID"],
+            commit=os.environ["GITHUB_SHA"],
+            trials=trials,
+            status="passed",
+        ),
+    )
+
+
+if __name__ == "__main__":
+    main()

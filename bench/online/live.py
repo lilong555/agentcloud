@@ -179,9 +179,11 @@ def cleanup(client, temp, path):
 
 
 @contextmanager
-def coordinator(folder, detached, *, ttl_only=False, queued_inference=False):
+def coordinator(
+    folder, detached, *, ttl_only=False, queued_inference=False, native=None
+):
     folder.mkdir(parents=True, exist_ok=True)
-    base, key = credentials()
+    base, key = (native.front, "") if native else credentials()
     admin = os.environ["AGENTCLOUD_TEST_PG_ADMIN"]
     db = "online_" + secrets.token_hex(6)
     token = secrets.token_hex(24)
@@ -193,7 +195,7 @@ def coordinator(folder, detached, *, ttl_only=False, queued_inference=False):
     ):
         env = dict(
             os.environ,
-            AGENTCLOUD_TOKENS=token + "=online",
+            AGENTCLOUD_TOKENS=token + ("=tenant-a" if native else "=online"),
             AGENTCLOUD_DATABASE_URL=connection(admin, db),
             AGENTCLOUD_RUNTIME_TOKEN=(CLIENT / "runtime-token").read_text().strip(),
             AGENTCLOUD_MODEL_URL=base,
@@ -232,6 +234,12 @@ def coordinator(folder, detached, *, ttl_only=False, queued_inference=False):
             cmd.append("--turn-idle-ttl-only")
         if queued_inference:
             cmd.append("--external-queued-inference")
+        if native:
+            env.update(
+                AGENTCLOUD_DYNAMO_CONTROL_URL=native.control,
+                AGENTCLOUD_DYNAMO_TOKEN=native.token,
+            )
+            cmd.append("--enable-experiment-controls")
         execute(admin, "CREATE DATABASE " + db)
         process = probe = reader = None
         online = False
@@ -248,6 +256,12 @@ def coordinator(folder, detached, *, ttl_only=False, queued_inference=False):
                         "unexpected controller",
                     )
                     online = True
+                    if native:
+                        require(
+                            caps["execution_feedback"]
+                            and caps["experiment_controls_enabled"],
+                            "missing native bridge",
+                        )
                     break
                 except OSError:
                     time.sleep(0.1)
@@ -296,7 +310,7 @@ def wait_state(c, sid, allowed, timeout=120):
     raise TimeoutError("waiting for " + str(allowed))
 
 
-def create(c, sid, *, queued_inference=False):
+def create(c, sid, *, queued_inference=False, group=""):
     accepted = c.call(
         "POST",
         "/v1/sessions",
@@ -306,6 +320,7 @@ def create(c, sid, *, queued_inference=False):
             actor_name="ac-" + sid,
             mode="external",
             profile="coding",
+            ablation_group=group,
         ),
     )
     if queued_inference and accepted["state"] == "WAITING_CAPACITY":
@@ -313,7 +328,8 @@ def create(c, sid, *, queued_inference=False):
             accepted["gate"] == "CLOSED" and accepted["mode"] == "external",
             "unsafe initial wait",
         )
-        return accepted
+        if not group or accepted.get("actor_uid"):
+            return accepted
     return wait_state(c, sid, {"RUNNING"})
 
 
@@ -350,7 +366,19 @@ def idle(c, sid, epoch, phase, turn_id):
     )
 
 
-def invoke(c, sid, epoch, request, messages, limit, *, tools=None, capture=None):
+def invoke(
+    c,
+    sid,
+    epoch,
+    request,
+    messages,
+    limit,
+    *,
+    tools=None,
+    capture=None,
+    token_ids=None,
+    terminal=False,
+):
     payload = dict(
         model=MODEL,
         messages=messages,
@@ -362,7 +390,17 @@ def invoke(c, sid, epoch, request, messages, limit, *, tools=None, capture=None)
     )
     if tools:
         payload["tools"] = tools
-    c.request(sid, request, payload)
+    if token_ids is not None:
+        payload.pop("reasoning_effort")
+        payload["nvext"] = {"token_data": token_ids}
+    if terminal:
+        c.call(
+            "POST",
+            c.path(sid) + "/requests",
+            dict(logical_request_id=request, payload=payload, terminal_turn=True),
+        )
+    else:
+        c.request(sid, request, payload)
     deadline = time.monotonic() + 110
     while time.monotonic() < deadline:
         r = c.get_request(sid, request)

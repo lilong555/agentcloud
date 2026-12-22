@@ -25,6 +25,21 @@ type DynamoBridge struct {
 	released  map[signals.Binding]uint64
 }
 
+func (b *DynamoBridge) matchesFrontend(modelURL string) bool {
+	if b == nil || b.SourceID == "" {
+		return false
+	}
+	if b.Clients == nil {
+		return b.Client.MatchesFrontend(modelURL)
+	}
+	for _, client := range b.Clients {
+		if !client.MatchesFrontend(modelURL) {
+			return false
+		}
+	}
+	return len(b.Clients) > 0
+}
+
 func (b *DynamoBridge) clientFor(s *Session) (*dynamo.Client, error) {
 	if b.Clients != nil {
 		client := b.Clients[s.TenantID]
@@ -106,7 +121,7 @@ func (b *DynamoBridge) Send(ctx context.Context, s *Session, state string) error
 	binding := b.binding(s)
 	unlock := b.lockBinding(binding)
 	defer unlock()
-	if s.DynamoFinalized && s.DynamoFinalizedEpoch == s.Epoch {
+	if s.DynamoFinalized {
 		return nil
 	}
 	b.mu.Lock()
@@ -149,7 +164,7 @@ func (b *DynamoBridge) Waiting(ctx context.Context, s *Session) (QueueObservatio
 	b.mu.Lock()
 	snapshot, wasFinal := b.finalized[binding]
 	b.mu.Unlock()
-	if s.DynamoFinalized && s.DynamoFinalizedEpoch == s.Epoch && s.DynamoFinalizedSnapshot != nil {
+	if s.DynamoFinalized && s.DynamoFinalizedSnapshot != nil {
 		snapshot = *s.DynamoFinalizedSnapshot
 		wasFinal = true
 	}
@@ -176,7 +191,7 @@ func (b *DynamoBridge) Session(ctx context.Context, s *Session) (dynamo.Receipt,
 	b.mu.Lock()
 	snapshot, wasFinal := b.finalized[binding]
 	b.mu.Unlock()
-	if s.DynamoFinalized && s.DynamoFinalizedEpoch == s.Epoch && s.DynamoFinalizedSnapshot != nil {
+	if s.DynamoFinalized && s.DynamoFinalizedSnapshot != nil {
 		snapshot = *s.DynamoFinalizedSnapshot
 		wasFinal = true
 	}
@@ -200,7 +215,7 @@ func (b *DynamoBridge) Finalize(ctx context.Context, s *Session) (dynamo.Finaliz
 	b.mu.Lock()
 	snapshot, wasFinal := b.finalized[binding]
 	b.mu.Unlock()
-	if s.DynamoFinalized && s.DynamoFinalizedEpoch == s.Epoch && s.DynamoFinalizedSnapshot != nil {
+	if s.DynamoFinalized && s.DynamoFinalizedSnapshot != nil {
 		snapshot = *s.DynamoFinalizedSnapshot
 		wasFinal = true
 	}
