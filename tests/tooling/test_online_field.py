@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 import unittest
@@ -5,12 +6,69 @@ from collections import Counter
 
 from bench.online.field import PLAN, profile, reconcile
 from bench.online.field_report import COUNTS, effects, summarize
-from bench.online.field_figure import simulated
+from bench.online.field_figure import measured, simulated
 from bench.online.long_sessions import encode, project
 from bench.online.native_worker import FULL_CAPACITY, QUOTA, fragment, prompts
 
 
 class OnlineFieldTests(unittest.TestCase):
+    def test_measured_field_receipts(self):
+        root = Path("docs/evidence/online-turn/field-50978408812")
+        doc = json.loads((root / "summary.json").read_text())
+        self.assertEqual(measured(doc), (root / "summary.svg").read_text())
+        attempts = set()
+        with (root / "pairs.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        for r in rows:
+            for key in ("direct", "terminal", "D_waiting", "E_waiting"):
+                self.assertIn(r[key], ("True", "False"))
+                r[key] = r[key] == "True"
+            r["turn"] = int(r["turn"])
+            for arm in "DE":
+                attempts.add(r[arm + "_attempt"])
+                for k in (
+                    "admission",
+                    "ttft",
+                    "pre_dispatch",
+                    "after_admission",
+                    "turn_time",
+                    "first_tool",
+                ):
+                    key = arm + "_" + k
+                    if r[key]:
+                        r[key] = float(r[key])
+                self.assertAlmostEqual(
+                    r[arm + "_ttft"],
+                    sum(
+                        r[arm + "_" + k]
+                        for k in ("pre_dispatch", "admission", "after_admission")
+                    ),
+                )
+                if r["direct"]:
+                    self.assertEqual(r[arm + "_kind"], "tool_arguments")
+            self.assertEqual(COUNTS[r["digest"]], int(r["prompt"]))
+        self.assertEqual(len(attempts), doc["matched_attempts"])
+        self.assertEqual(2 * len(rows), 940)
+        self.assertEqual(len(doc["trials"]), 2 * len(PLAN))
+        for trial in doc["trials"]:
+            self.assertEqual(trial["active_bindings"], 0)
+            self.assertEqual(trial["service"]["status"], "counts_matched")
+            self.assertEqual(trial["cleaned"], 2 * trial["users"] + trial["resumes"])
+            batch = [r for r in rows if int(r["pair"]) == trial["pair"]]
+            self.assertEqual(len(batch), trial["models"])
+            self.assertEqual(sum(int(r["prompt"]) for r in batch), trial["prompt"])
+            self.assertEqual(
+                sum(int(r[trial["arm"] + "_output"]) for r in batch), trial["output"]
+            )
+        for key in ("full", "spread", "burst", "quota"):
+            group = [
+                r
+                for r in rows
+                if (int(r["capacity"]) == QUOTA) == (key == "quota")
+                and (key in ("full", "quota") or key == r["profile"])
+            ]
+            self.assertEqual(summarize(group), doc["groups"][key])
+
     def test_long_trajectory_receipts(self):
         root = Path("docs/evidence/online-turn/field-50978408812")
         doc = json.loads((root / "long.json").read_text())

@@ -1,5 +1,7 @@
 # 原生 ThunderAgent 与在线沙箱的生命周期联动
 
+[多用户双轮实机对照](ONLINE_FIELD.md)使用整机逻辑容量和共享配额分别测量收益频率、首个工具参数延迟及完整任务吞吐。下文的 320 Token 实验用于定位机制生效条件。
+
 **在 320 Token 的受控逻辑上限下，沙箱反馈让一个原本要等待约 10 秒的请求直接获得准入。** 该请求从 Go 派发到首段正文用时由 10.505 秒降至 0.599 秒。上限为 8,192 Token 时，两组都能直接放行。每个组合只有一条竞争请求，结论针对准入机制。
 
 [实机运行 50973003353](https://github.com/lilong555/agentcloud/actions/runs/50973003353) · [运行源码 e2fc0db](https://github.com/lilong555/agentcloud/commit/e2fc0dbf085201904a5587d03636aad5a3c604eb) · [原生回执与请求记录](evidence/online-turn/native-50973003353/summary.json) · [vLLM 对账](evidence/online-turn/native-50973003353/audit.json) · [Runner 清理](evidence/online-turn/native-50973003353/runner-cleanup.json)

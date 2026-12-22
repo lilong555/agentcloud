@@ -1,5 +1,50 @@
 # 多用户在线会话中的原生准入反馈
 
+**按当前整机容量运行，48 对用户请求中，0 对出现可归因于解除逻辑排队的秒级收益。** 在相同八用户工作流上施加 10,240 Token 配额后，32 对中有 8 对（25.0%）同时缩短至少 1 秒准入等待和首片段延迟，1 对（3.1%）反向变慢。收益集中在预算确实阻挡了回访的时段。
+
+[实机运行 50978408812](https://github.com/lilong555/agentcloud/actions/runs/50978408812) · [冻结方案与运行代码](https://github.com/lilong555/agentcloud/commit/62e721725dcbfafdc2d7135489804e123b61e383) · [470 对请求明细](evidence/online-turn/field-50978408812/pairs.csv) · [12 批指标和服务计数](evidence/online-turn/field-50978408812/summary.json) · [原生联动机制](ONLINE_NATIVE.md)
+
+## 实机结果
+
+D 为独立调度，E 为联动调度。每行按 D → E 排列。用户请求的首片段从用户触发时刻计起。**160 次用户触发调用的首片段全部是工具参数**，对应模型开始交付工具调用的时间。用户看到自然语言回答的延迟没有直接测量。
+
+| 场景 | 用户请求对数 | 明显排队次数 | 平均首片段 | 首片段 P95 | 整轮 P95 | 完整任务/小时 |
+|---|---:|---:|---:|---:|---:|---:|
+| 整机，4 用户集中到达 | 16 | 0 → 0 | 3.70 → 2.20 s | 6.71 → 4.96 s | 41.72 → 40.56 s | 167.94 → 176.31 |
+| 整机，8 用户错峰到达 | 32 | 0 → 0 | 2.04 → 3.11 s | 4.07 → 6.96 s | 39.67 → 39.60 s | 135.01 → 136.09 |
+| 小配额，8 用户错峰到达 | 32 | 10 → 3 | 4.81 → 2.95 s | 12.30 → 7.76 s | 97.16 → 59.31 s | 122.77 → 133.23 |
+
+![实机各组的双向收益计数与首片段 P95](evidence/online-turn/field-50978408812/summary.svg)
+
+### 整机容量，为何没有复现 320 Token 的收益
+
+[服务配置](evidence/online-turn/field-50978408812/service-config.json)显示前缀缓存开启。负载中最大输入 6,191 Token，生成上限 64 Token。即使 8 条会话全部达到这个上限，也只需 50,040 Token，约为整机逻辑上限的 7.6%。整机组 E 的 24 次回访前快照均显示实际降权。D 和 E 共 516 次普通调用中，Rust 等待最长仅 2.74 毫秒，连 100 毫秒的排队阈值都未达到。
+
+48 对用户请求中，首片段快至少 1 秒的有 9 对，慢至少 1 秒的有 7 对。差异发生在准入等待以外。两种负载汇总后首片段 P95 从 6.04 秒降至 4.96 秒，均值从 2.59 秒升至 2.80 秒。四组配对的任务吞吐变化依次为 +13.59%、−2.88%、+4.79%、−2.46%。吞吐方向随批次变化。
+
+最慢一次回访在第 1 号配对、E 组、第 3 号会话，均从 0 编号。23.107 秒中约 14 毫秒发生在 Go 派发前，Rust 准入仅 0.228 毫秒，从派发到首片段扣除 Rust 等待后还剩约 23.093 秒。沙箱当时处于 SUSPENDED，恢复在模型调用完成后才开始。回执可将长尾定位至推理链路，跨机传输、引擎等待和首段参数生成各自的耗时未单独采集。该样本完整保留。
+
+### 小配额，谁受益、收益有多大
+
+32 对用户请求中，16 对首次触发，16 对回访。首次触发有 1 对同时改善，回访有 **7/16 对（43.8%）** 同时改善、1 对同时恶化。8 对受益请求的首片段延迟降幅中位数为 9.65 秒，范围 3.29 至 11.18 秒。放回全部 32 对后，中位数为 0.23 秒，均值为 1.86 秒。单看首片段，10 对改善至少 1 秒、4 对恶化至少 1 秒，另 18 对变化小于 1 秒。5 秒内收到首片段的请求由 22 个增至 28 个。
+
+| 用户触发至首片段的平均时长 | D 独立 | E 联动 |
+|---|---:|---:|
+| 用户到达至 Go 派发 | 0.380 s | 0.380 s |
+| Rust 准入等待 | 2.544 s | 0.536 s |
+| 派发至首片段扣除 Rust 等待 | 1.887 s | 2.039 s |
+| 合计 | 4.811 s | 2.955 s |
+
+平均准入等待减少 2.008 秒，后续环节合计增加约 0.152 秒。8 次受益中有 7 次的准入等待缩短超过 5 秒，主要量级与原生 10 秒超时恢复分支吻合。逐请求日志没有记录强制放行原因，因而仅按实际等待计数。140 对普通自动续调中，23 对准入快至少 1 秒、8 对慢至少 1 秒。每次自动续调的平均 Rust 等待从 1.529 秒降至 0.447 秒。
+
+两种顺序的双轮任务吞吐分别变化 **+3.27% 和 +13.79%**，按完成任务数除以两批总用时汇总提升 8.52%。每会话 Actor 预留从 51.33 降至 42.16 GB·s。两批的首片段 P95 分别变化 −38.96% 和 +2.06%。批次之间存在差异，每个场景只做了两组配对，百分比以同场景的 D 为分母。
+
+### 核验范围
+
+GitHub Actions x86 上的 Go Coordinator、PostgreSQL、原生 Dynamo 和 gVisor MEMORY 连接现有 Ascend Qwen4-35B-A3B 服务。12 批共 80 条双轮会话、940 次推理，含 160 次用户触发、700 次普通自动续调和 80 次 FINAL，3 次预检另计。推理端 3,747,740 个输入 Token、57,472 个输出 Token 与控制面逐批对账一致。697 次调用达到 64 Token 生成上限。前缀缓存命中 75.41%，KV 占用采样峰值 5.77%，引擎抢占 0 次。提示共享来自四条固定分支，缓存命中率仅描述本次工作流。
+
+共 2,230 次控制面工具操作，55 个会话在首次放置就绪前已经派发推理。70 次压力回收后恢复通过内存一致性核验，TTL 单独触发 0 次。每批结束时活跃推理绑定为零，80 个 Actor 和 150 个 Tag 均有清理回执，[Runner 无残留容器](evidence/online-turn/field-50978408812/runner-cleanup.json)。工作流完成以固定步骤和工具结果核验为准，自主任务解题率与线上自然到达频率需要独立数据。
+
 ## 测量协议
 
 研究问题是沙箱状态反馈在多大比例的用户请求上解除原生推理准入等待，以及等待变化能否传递到首片段、整轮完成和任务吞吐。[执行计划](../bench/online/field.py)固定两种工作负载和两套容量口径。
@@ -39,3 +84,46 @@
 [原生适配器](../experiments/dynamo/field_replay/src/adapter.rs)复用经摘要校验的 Rust 状态机。E 仅模拟已输出最终文本、当次未发起工具且没有未完成工具 RPC 时的 PARKED 折扣。每两秒刷新，下一次请求到达时结束，最长保持 600 秒。该信号只使用当时已有事件，用户触发标签仅在计分时加入。公开数据缺少完整后台进程生命周期，文本边界只是跨轮空闲的代理，未模拟 MEMORY 挂起及恢复。模拟尾延迟受引擎时钟与合成并发影响，和真实 Ascend 数据分别报告。
 
 [二进制构建](https://github.com/lilong555/agentcloud/actions/runs/50979490400) · [各组合指标](evidence/online-turn/field-50978408812/sensitivity.json) · [逐并发复算](evidence/online-turn/field-50978408812/long.json)。30 个组合在独立复跑中逐请求日志完全一致，重复运行仅用于一致性检查。
+
+## 复现
+
+仓库包含逐对指标、逐批独立计数和可复算的摘要。原始归档在实验机的 `/mnt/workspace/agentcloud-online-turn-50978408812/`，对应[校验清单](evidence/online-turn/field-50978408812/SHA256SUMS)。在仓库根目录使用 Python 3.11 及以上版本。
+
+```bash
+python3 -m unittest discover -s tests/tooling -p test_online_field.py
+```
+
+原始归档复算中，`ARCHIVE` 指向上述存档目录。该过程只需要文件和 CPU。
+
+```bash
+set -euo pipefail
+ID=50978408812
+E="$PWD/docs/evidence/online-turn/field-$ID"
+B="$PWD/artifacts/recompute-$ID"
+mkdir -p "$B"
+(cd "$ARCHIVE" && sha256sum -c "$E/SHA256SUMS")
+unzip -qn "$ARCHIVE/online-turn-field.zip" -d "$B/live"
+gzip -dc "$ARCHIVE/qwen-$ID.jsonl.gz" > "$B/metrics.jsonl"
+tar -xzf "$ARCHIVE/tracelab-receipts.tar.gz" -C "$B"
+python3 -m bench.online.field_report "$B/live" --metrics "$B/metrics.jsonl" --out "$B"
+python3 -m bench.online.long_report "$B/output" --repeat "$B/repeat" --out "$B/long.json"
+python3 -m bench.online.field_figure "$B"
+for f in summary.json pairs.csv long.json summary.svg long.svg; do cmp "$E/$f" "$B/$f"; done
+```
+
+重新执行长会话模拟时，`TRACE` 指向[原始投影摘要](../bench/online/long_sessions.py)匹配的 `tracelab-sessions.jsonl.gz`。使用 [ARM64 静态模拟器](../.github/workflows/field-replay.yml)和已有的归档二进制。模拟器只在离线计算环境执行，真实沙箱固定在 x86。
+
+```bash
+python3 -m bench.online.long_sessions "$B/new" --input "$TRACE" --binary "$ARCHIVE/field-replay"
+```
+
+实机复验使用[在线工作流](../.github/workflows/online-turn.yml)的 `field` 阶段。由服务机器上的 `/tokenize` 对[四份固定分支](../bench/online/corpus.py)生成 29 种输入序列。通过工作流的 `AGENTCLOUD_ONLINE_IDS` 传入压缩清单，`AGENTCLOUD_ONLINE_QWEN4` 按[原生接入说明](ONLINE_NATIVE.md)临时注入。在推理服务所在机器同步执行[只读计数采集](../bench/online/observe.py)。仓库固定预分词清单的整表摘要，输入模板变化会触发校验。
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -p artifacts/field
+python3 -m bench.online.native_worker field-inputs | gzip -c |
+  ssh -T cannlab "set -o pipefail; gzip -dc | python3 -c '$(cat bench/online/tokenize.py)' --ids | gzip -c" |
+  gzip -dc | python3 -m bench.online.native_worker pack > artifacts/field/inputs
+```
