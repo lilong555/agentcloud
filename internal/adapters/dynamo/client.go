@@ -292,6 +292,16 @@ func (c *Client) generation(b signals.Binding) string {
 	return entry.Generation
 }
 
+// EnsureBinding rotates the inference lease on an Actor epoch change without
+// publishing any execution state. Only an inference attempt may register fresh.
+func (c *Client) EnsureBinding(ctx context.Context, b signals.Binding) error {
+	if c.generation(b) != "" {
+		return nil
+	}
+	_, err := c.Register(ctx, b)
+	return err
+}
+
 type FinalizeReceipt struct {
 	ProtocolVersion   int      `json:"protocol_version"`
 	Accepted          bool     `json:"accepted"`

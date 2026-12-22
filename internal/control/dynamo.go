@@ -130,6 +130,11 @@ func (b *DynamoBridge) Send(ctx context.Context, s *Session, state string) error
 	if wasFinal {
 		return nil
 	}
+	// The online control arm keeps identity fencing across restores, with
+	// exactly zero sandbox state updates to the native scheduler.
+	if s.AblationGroup == "D" {
+		return client.EnsureBinding(ctx, binding)
+	}
 	if _, err := client.Register(ctx, binding); err != nil {
 		return err
 	}

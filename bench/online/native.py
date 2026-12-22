@@ -20,9 +20,7 @@ from runtime.client import CloudError
 
 
 @contextmanager
-def frontend(folder):
-    private = os.environ.pop("AGENTCLOUD_ONLINE_QWEN4")
-    original_ids = os.environ.pop("AGENTCLOUD_ONLINE_IDS")
+def frontend(folder, capacity, private, original_ids):
     inputs = verified_ids(json.loads(original_ids))
     folder.mkdir(parents=True, exist_ok=True)
     ledger = (folder / "upstream.jsonl").resolve()
@@ -58,6 +56,7 @@ def frontend(folder):
                     "bench.online.native_worker",
                     str(model),
                     str(ledger),
+                    str(capacity),
                 ],
                 env,
             )
@@ -175,6 +174,7 @@ def verify_budget(snapshot, state, multiplier):
     return (
         snapshot["program_present"]
         and snapshot["phase"] == "Acting"
+        and snapshot["lifecycle"] == "Active"
         and base
         and not snapshot.get("session_active_requests")
         and snapshot["state"] == state
@@ -216,13 +216,18 @@ def observe(c, actor, report, label, state, multiplier):
             "sequence",
             "fresh",
             "phase",
+            "lifecycle",
             "baseline_tokens",
             "logical_budget_tokens",
             "execution_multiplier",
         )
     }
     print(report["group"], label, report["states"][label], flush=True)
-    return receipt["binding_generation"]
+    return dict(
+        receipt["binding"],
+        registration_generation=receipt["binding_generation"],
+        protocol_version=1,
+    )
 
 
 def call_model(c, actor, source, turn, terminal, inputs, ledger, previous, report):
@@ -230,6 +235,40 @@ def call_model(c, actor, source, turn, terminal, inputs, ledger, previous, repor
     msgs = messages(source, turn)
     key = digest(source, msgs)
     output = []
+    observation = {"waiting_seen": False, "reasoning": None}
+
+    def sample():
+        if observation["reasoning"] is not None:
+            return
+        try:
+            snap = native(c, sid)["snapshot"]
+        except CloudError as exc:
+            # DISPATCHING is persisted before the lease registration RPC.
+            if exc.code == "native_observation_unavailable":
+                return
+            raise
+        if snap.get("session_waiting_requests"):
+            observation["waiting_seen"] = True
+        elif (
+            snap["phase"] == "Reasoning"
+            and snap["lifecycle"] == "Active"
+            and snap.get("session_active_requests")
+        ):
+            require(
+                snap["baseline_tokens"]
+                and snap["logical_budget_tokens"] == snap["baseline_tokens"],
+                "discounted reasoning",
+            )
+            observation["reasoning"] = {
+                k: snap[k]
+                for k in (
+                    "baseline_tokens",
+                    "logical_budget_tokens",
+                    "state",
+                    "execution_multiplier",
+                )
+            }
+
     row = live.invoke(
         c,
         sid,
@@ -240,6 +279,7 @@ def call_model(c, actor, source, turn, terminal, inputs, ledger, previous, repor
         capture=output,
         token_ids=inputs[key],
         terminal=terminal,
+        on_dispatch=None if terminal else sample,
     )
     match_stream(ledger, previous + len(report["calls"]), key, output[0], row)
     snap = native(c, sid)["snapshot"]
@@ -271,6 +311,7 @@ def call_model(c, actor, source, turn, terminal, inputs, ledger, previous, repor
             admission_ms=matches[0]["wait_ms"],
             epoch=epoch,
             submitted_in=actor["state"],
+            **observation,
         )
     )
     print(
@@ -292,12 +333,14 @@ def trial(stack, inputs, ledger, group, previous, folder):
         before = live.memory(c, sid, 1, True)
         live.create(c, other, group=group)
         call_model(c, actor, "he-0", 0, False, inputs, ledger, previous, report)
-        generation = observe(c, actor, report, "running", "RUNNING_FAST", 1)
+        original = observe(c, actor, report, "running", "RUNNING_FAST", 1)
         live.idle(c, sid, 1, "START", sid + "-turn")
         observe(c, actor, report, "idle", "PARKED", 0.1)
         # This real third admission on two slots drives the pressure reclaim.
         waiting = live.create(c, peer, group=group, queued_inference=True)
-        call_model(c, waiting, "he-1", 0, True, inputs, ledger, previous, report)
+        # FINAL bypasses normal budget admission. The competing call must be
+        # ordinary, followed by a distinct real request that retires its program.
+        call_model(c, waiting, "he-1", 0, False, inputs, ledger, previous, report)
         admitted = live.wait_state(c, peer, {"RUNNING"})
         demand = admitted["admissions"]["initial"]
         require(demand["attempt_count"] >= 2, "missing real capacity rejection")
@@ -307,6 +350,7 @@ def trial(stack, inputs, ledger, group, previous, folder):
             dispatched_before_ready=report["calls"][-1]["sent"]
             < live.stamp(demand["ready_at"]),
         )
+        call_model(c, admitted, "he-2", 0, True, inputs, ledger, previous, report)
         sleeping = live.wait_state(c, sid, {"SUSPENDED"})
         require(
             sleeping["manifest"]["fidelity"] == "MEMORY"
@@ -316,6 +360,10 @@ def trial(stack, inputs, ledger, group, previous, folder):
         observe(c, sleeping, report, "suspended", "SUSPENDED", 0)
         live.idle(c, sid, 1, "END", sid + "-turn")
         call_model(c, sleeping, "he-0", 1, False, inputs, ledger, previous, report)
+        require(
+            report["calls"][-1]["reasoning"],
+            "missing in-flight detached reasoning receipt",
+        )
         require(c.session(sid)["state"] == "SUSPENDED", "inference woke Actor")
         observe(c, sleeping, report, "detached", "SUSPENDED", 0)
         c.lifecycle(peer, "suspend", 1, "peer-complete")
@@ -335,9 +383,18 @@ def trial(stack, inputs, ledger, group, previous, folder):
             "restored RAM or identity mismatch",
         )
         report.update(ram_match=True, write_fenced=True)
-        if group == "E":
-            restored = observe(c, ready, report, "restored", "RUNNING_FAST", 1)
-            require(restored != generation, "epoch did not rotate native generation")
+        restored = observe(c, ready, report, "restored", "RUNNING_FAST", 1)
+        require(
+            restored["registration_generation"] != original["registration_generation"],
+            "epoch did not rotate native generation",
+        )
+        status, denied = stack.control_call("session", original)
+        require(
+            status == 409 and denied["error"] == "stale_generation",
+            "stale binding survived restore",
+        )
+        report["retired_epoch_rejected"] = True
+        report["generation_rotated"] = True
         call_model(c, ready, "he-2", 0, True, inputs, ledger, previous, report)
         for item, epoch in ((sid, 2), (other, 1)):
             c.lifecycle(item, "suspend", epoch, "done")
@@ -353,22 +410,22 @@ def trial(stack, inputs, ledger, group, previous, folder):
 def main():
     check = sys.argv[1:] == ["--preflight"]
     folder = live.OUT / ("native-preflight" if check else "native")
-    with frontend(folder) as (stack, inputs, ledger):
-        if check:
+    private = os.environ.pop("AGENTCLOUD_ONLINE_QWEN4")
+    original_ids = os.environ.pop("AGENTCLOUD_ONLINE_IDS")
+    if check:
+        with frontend(folder, 8192, private, original_ids) as (stack, inputs, ledger):
             preflight(stack, inputs, ledger)
-            return
-        trials = []
-        for group in ("D", "E"):
-            trials.append(
-                trial(
-                    stack,
-                    inputs,
-                    ledger,
-                    group,
-                    sum(len(t["calls"]) for t in trials),
-                    folder / group,
-                )
-            )
+        return
+    trials = []
+    for capacity, order in ((8192, "DE"), (320, "ED")):
+        root = folder / str(capacity)
+        with frontend(root, capacity, private, original_ids) as (stack, inputs, ledger):
+            previous = 0
+            for group in order:
+                data = trial(stack, inputs, ledger, group, previous, root / group)
+                data["logical_capacity"] = capacity
+                previous += len(data["calls"])
+                trials.append(data)
     save(
         folder / "summary.json",
         dict(

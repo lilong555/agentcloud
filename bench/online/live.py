@@ -378,6 +378,7 @@ def invoke(
     capture=None,
     token_ids=None,
     terminal=False,
+    on_dispatch=None,
 ):
     payload = dict(
         model=MODEL,
@@ -404,6 +405,8 @@ def invoke(
     deadline = time.monotonic() + 110
     while time.monotonic() < deadline:
         r = c.get_request(sid, request)
+        if on_dispatch and r["status"] == "DISPATCHING":
+            on_dispatch()
         if r["status"] == "COMPLETED":
             receipt = c.claim(sid, request, epoch)
             out = receipt["result"]

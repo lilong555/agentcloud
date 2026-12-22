@@ -2,11 +2,50 @@ package control
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lilong555/agentcloud/internal/adapters/dynamo"
+	"github.com/lilong555/agentcloud/internal/signals"
 )
+
+func TestOnlineBaselineRotatesIdentityWithoutState(t *testing.T) {
+	var registrations atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input signals.Binding
+		if r.URL.Path != "/v1/execution/bindings" || json.NewDecoder(r.Body).Decode(&input) != nil {
+			t.Errorf("unexpected control RPC: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		registrations.Add(1)
+		_ = json.NewEncoder(w).Encode(dynamo.Receipt{ProtocolVersion: 1, Accepted: true, Reconciled: true,
+			Binding: input, RoutingSessionID: "ac:id", BindingGeneration: newID(), InferenceLease: newID()})
+	}))
+	defer endpoint.Close()
+	client, err := dynamo.NewClient(endpoint.URL, "test-control-token-0123456789abcdef", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &DynamoBridge{Client: client, SourceID: "test"}
+	s := &Session{TenantID: "a", SessionID: "online", WorkspaceID: "w", Actor: Actor{UID: "uid"}, Epoch: 1, AblationGroup: "D"}
+	if _, err = b.Headers(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	for _, epoch := range []uint64{1, 2, 2} {
+		s.Epoch = epoch
+		if err := b.Send(context.Background(), s, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if registrations.Load() != 2 {
+		t.Fatalf("wanted one registration per epoch, got %d", registrations.Load())
+	}
+}
 
 func TestOnlineNativeBindingRequiresVerifiedActor(t *testing.T) {
 	client, err := dynamo.NewClient("http://127.0.0.1:18081", "test-control-token-0123456789abcdef", nil)

@@ -57,7 +57,7 @@ def text_hash(content):
     return hashlib.sha256(content.encode()).hexdigest()
 
 
-async def serve(model_path, ledger):
+async def serve(model_path, ledger, capacity):
     import aiohttp
     from dynamo.llm import (
         ModelInput,
@@ -150,7 +150,10 @@ async def serve(model_path, ledger):
 
     config = ModelRuntimeConfig()
     config.context_length = 8192
-    config.total_kv_blocks = 512
+    # The logical worker ceiling is a test input, independent of vLLM memory.
+    if capacity not in (320, 8192):
+        raise ValueError("unknown admission boundary")
+    config.total_kv_blocks = capacity // 16
     config.max_num_seqs = 8
     config.kv_event_publishing_enabled = False
     runtime = DistributedRuntime(
@@ -176,4 +179,4 @@ if __name__ == "__main__":
         print(json.dumps(prompts()))
     else:
         os.chdir(Path(__file__).resolve().parents[2])
-        asyncio.run(serve(sys.argv[1], Path(sys.argv[2])))
+        asyncio.run(serve(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])))

@@ -2,7 +2,7 @@
 
 [七种负载的扩展实测](ONLINE_WORKLOADS.md)覆盖短回访、长回访、错峰、不同工作集与 2 至 6 个会话，并单独核验真实模型输出的执行正确率。
 
-**同一台 Runner、三个会话竞争两个沙箱槽位时，压力回收稳定提高了任务吞吐，首次推理前移进一步缩短了首轮响应。** 保留 C 作为在线主基线。对于首请求可完全由外置 Harness 提供、且优先考虑首轮延迟的场景，J 提供可选的并行路径。
+**同一台 Runner、三个会话竞争两个沙箱槽位时，压力回收稳定提高了任务吞吐，首次推理前移进一步缩短了首轮响应。** I、C、J 三组均在 Python 侧做逻辑准入。原生 ThunderAgent 的反馈对照以 J 的沙箱能力为共同起点。
 
 [实机运行 50837754768](https://github.com/lilong555/agentcloud/actions/runs/50837754768) · [执行代码 8b4b8db](https://github.com/lilong555/agentcloud/commit/8b4b8db) · [配对与逐会话数据](evidence/online-turn/coordination-50837754768/results.json) · [vLLM 计数](evidence/online-turn/coordination-50837754768/service.json) · [归档校验清单](evidence/online-turn/coordination-50837754768/SHA256SUMS)
 
@@ -55,9 +55,9 @@
 
 | 组别 | 已交付轮次的空闲回收 | 首次容量拒绝后 | 回访时 |
 |---|---|---|---|
-| I 独立调度对照 | 仅 TTL 30 秒 | 等沙箱就绪再推理 | 先推理，按需恢复 |
-| C 在线主基线 | TTL 30 秒，真实排队时可提前回收 | 等沙箱就绪再推理 | 先推理，按需恢复 |
-| J 联合调度 | 同 C | 首个独立推理请求可与准入等待重叠 | 先推理，按需恢复 |
+| I 固定 TTL | 仅 TTL 30 秒 | 等沙箱就绪再推理 | 先推理，按需恢复 |
+| C 压力回收 | TTL 30 秒，真实排队时可提前回收 | 等沙箱就绪再推理 | 先推理，按需恢复 |
+| J 压力回收与首次推理并行 | 同 C | 首个独立推理请求可与准入等待重叠 | 先推理，按需恢复 |
 
 I 组保留前缀缓存、超卖、MEMORY 恢复和回访先推理能力。这里的独立性限定在初次推理与首次放置的串行关系，以及定时回收对队列压力的隔离。三组都采用 [C 组逻辑预算](ONLINE_TURNS.md)，推理中全额记账，ACTING 半衰期 1 秒，5 秒复核。对照中没有调整权重或新增预测算法。
 
@@ -75,7 +75,7 @@ I 组保留前缀缓存、超卖、MEMORY 恢复和回访先推理能力。这�
 
 启用 `--turn-idle-ttl=30s --external-suspended-inference` 对应 C。I 另加 `--turn-idle-ttl-only`。J 在 C 的基础上加 `--external-queued-inference`。这些开关默认关闭。
 
-[控制面](../internal/control/turn_idle.go)仅对已持久化首次容量拒绝的外置会话开放一次推理。首轮提示必须能由 Harness 独立提供。模型请求沿用租户、会话、逻辑请求 ID 和执行代次校验。已有 Actor 需与首次准入回执匹配，首次 Create 被拒时允许尚未分配 UID。原生重试与唤醒保持运行。Harness 在第一次文件操作前复核代次、Actor 身份、RUNNING 与 OPEN。模型成功和执行就绪分别记账。
+[控制面](../internal/control/turn_idle.go)仅对已持久化首次容量拒绝的外置会话开放一次推理。首轮提示必须能由 Harness 独立提供。模型请求沿用租户、会话、逻辑请求 ID 和执行代次校验。已有 Actor 需与首次准入回执匹配，直连模型时首次 Create 被拒可暂缺 UID。使用原生 Dynamo 时，等待取得已核验的 Actor UID 后再登记推理。原生重试与唤醒保持运行。Harness 在第一次文件操作前复核代次、Actor 身份、RUNNING 与 OPEN。模型成功和执行就绪分别记账。
 
 同一代次内的短回访可能连续发生。Harness 以结束该轮的逻辑请求 ID 标识空闲窗口，重复通知共享回执，下一轮独立计时。逻辑预算队列在超时退出时清理等待条目，避免后续新会话一直排在失效条目之后。相关测试见[控制器生命周期](../internal/control/turn_idle_test.go)与[回放验证](../tests/tooling/test_online_turn.py)。
 

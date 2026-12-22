@@ -6,15 +6,15 @@
 
 ## 对照方法
 
-三组均使用外置 Harness、1 秒半衰期的 ACTING 指数衰减、5 秒预算复核、10,240 Token 逻辑容量、30 秒空闲 TTL、前缀缓存和回访先推理。任务轮内保留沙箱，回访需要工具时执行 MEMORY 恢复。
+三组均使用外置 Harness、[Python 准入队列](../bench/online/budget.py)、1 秒半衰期的 ACTING 指数衰减、5 秒预算复核、10,240 Token 逻辑容量、30 秒空闲 TTL、前缀缓存和回访先推理。任务轮内保留沙箱，回访需要工具时执行 MEMORY 恢复。
 
 | 组 | 沙箱回收 | 首次准入被拒后的处理 |
 |---|---|---|
 | I 独立 TTL | 仅按 TTL 回收 | 等沙箱就绪再推理 |
-| C 在线主基线 | 原生排队时允许提前回收已空闲至少 1 秒的会话 | 等沙箱就绪再推理 |
-| J 联合调度 | 同 C | 将首个独立模型请求与沙箱排队重叠，工具仍等沙箱就绪 |
+| C 压力回收 | 原生排队时允许提前回收已空闲至少 1 秒的会话 | 等沙箱就绪再推理 |
+| J 压力回收与首次推理并行 | 同 C | 将首个独立模型请求与沙箱排队重叠，工具仍等沙箱就绪 |
 
-推理端运行单卡双芯片昇腾 A3、Qwen4-35B-A3B、BF16、vLLM Ascend、TP2、MTP3，最多同时执行两条序列。执行端在同一 GitHub Actions x86 Ubuntu 24.04 Runner 上运行 PostgreSQL 18、Go Coordinator 与 gVisor MEMORY。两个 Worker 各一个槽位，每个 Actor 预留 896 MiB。工作集为沙箱内的随机内存连续性探针。执行边界见[联合调度协议](ONLINE_COORDINATION.md)。
+推理端运行单卡双芯片昇腾 A3、Qwen4-35B-A3B、BF16、vLLM Ascend、TP2、MTP3，最多同时执行两条序列。执行端在同一 GitHub Actions x86 Ubuntu 24.04 Runner 上运行 PostgreSQL 18、Go Coordinator 与 gVisor MEMORY。两个 Worker 各一个槽位，每个 Actor 预留 896 MiB。工作集为沙箱内的随机内存连续性探针。执行边界见[回收与并行实验协议](ONLINE_COORDINATION.md)。
 
 ### 负载来源
 

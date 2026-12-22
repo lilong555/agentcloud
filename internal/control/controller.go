@@ -1053,17 +1053,37 @@ func (c *Controller) signalContext(parent context.Context, session *Session, sta
 	}
 	c.lock()
 	live := c.state.Sessions[key(session.TenantID, session.SessionID)]
-	if live == nil || live.DynamoFinalized || live.AblationGroup != "" && live.AblationGroup != "E" {
+	if live == nil || live.DynamoFinalized {
+		c.mu.Unlock()
+		return
+	}
+	_, native := c.cfg.Signals.(*DynamoBridge)
+	online := native && c.cfg.TurnIdleTTL > 0 && live.Mode == "external"
+	bindingOnly := online && live.AblationGroup == "D" && live.Epoch > 1
+	if !bindingOnly && live.AblationGroup != "" && live.AblationGroup != "E" {
 		c.mu.Unlock()
 		return
 	}
 	// An Actor can do work without ever running a model. Do not create
 	// native registrations from heartbeats before the first model receipt.
-	if _, native := c.cfg.Signals.(*DynamoBridge); native && c.cfg.TurnIdleTTL > 0 && live.Mode == "external" {
+	if online {
 		if live.Actor.UID == "" || live.Actor.UID != live.ActorUID || !c.hasModelReceiptLocked(live) {
 			c.mu.Unlock()
 			return
 		}
+	}
+	if bindingOnly {
+		snapshot := copyValue(live)
+		c.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+		defer cancel()
+		if err := c.cfg.Signals.Send(ctx, snapshot, ""); err != nil {
+			c.lock()
+			c.event(live, "native.binding_pending", err.Error())
+			_ = c.persistContext(parent)
+			c.mu.Unlock()
+		}
+		return
 	}
 	// Derive the state under the lock so a delayed completion cannot overwrite a newer lifecycle.
 	switch live.State {

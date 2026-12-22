@@ -126,6 +126,9 @@ jobs:
           python3 scripts/ci_live_cleanup.py
           mkdir -p artifacts/online
           cp docs/evidence/ci-live-cleanup.json artifacts/online/runner-cleanup.json
+      - name: Audit native trial denominators, streams and Actor cleanup
+        if: success() && env.STAGE == 'native'
+        run: python3 -m bench.online.native_audit artifacts/online --out artifacts/online/audit.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

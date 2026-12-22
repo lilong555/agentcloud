@@ -39,6 +39,7 @@ class OnlineNativeTests(unittest.TestCase):
         row = dict(
             program_present=True,
             phase="Acting",
+            lifecycle="Active",
             baseline_tokens=219,
             state="PARKED",
             execution_multiplier=0.1,
@@ -49,6 +50,7 @@ class OnlineNativeTests(unittest.TestCase):
         self.assertTrue(verify_budget(row, "PARKED", 0.1))
         for invalid in (
             dict(phase="Reasoning"),
+            dict(lifecycle="Paused"),
             dict(program_present=False),
             dict(session_active_requests=1),
             dict(logical_budget_tokens=219),

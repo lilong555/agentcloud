@@ -1,10 +1,12 @@
 # AgentCloud
 
+[在线沙箱与原生 ThunderAgent](docs/ONLINE_NATIVE.md)使用相同的压力回收、首次推理并行和按需恢复能力。独立调度组与联动组都通过 Dynamo 原生准入，联动组另外接收可信的沙箱生命周期状态。对照直接检查 Rust 记账、准入等待与 MEMORY 恢复连续性。
+
 [七种在线负载实测](docs/ONLINE_WORKLOADS.md)覆盖 114 条双轮会话、345 次真实 Qwen4 请求和 85 次 MEMORY 恢复。四会话长回访下，压力回收较独立 TTL 使吞吐提高 22.1%，Actor 预留成本降低 28.4%。短回访下，提前回收会把等待转移给很快返回的用户。[逐场景对照图](docs/evidence/online-turn/varied-50848033268/comparison.svg)
 
-[推理与沙箱联合调度对照](docs/ONLINE_COORDINATION.md)在真实 Qwen4 与 gVisor MEMORY 上执行 9 批、315 次推理。三会话竞争两槽位时，相对独立 TTL，按准入压力回收空闲沙箱使双轮任务吞吐提高 10.3%。在相同压力回收下，首次推理与沙箱排队重叠使每批最慢首轮完成时间的均值从 33.05 秒降至 30.56 秒，任务吞吐均值下降 3.9%。[实机时间线](docs/evidence/online-turn/coordination-50837754768/initial.svg)
+[压力回收与首次推理并行对照](docs/ONLINE_COORDINATION.md)在真实 Qwen4 与 gVisor MEMORY 上执行 9 批、315 次推理。三会话竞争两槽位时，相对独立 TTL，按准入压力回收空闲沙箱使双轮任务吞吐提高 10.3%。在相同压力回收下，首次推理与沙箱排队重叠使每批最慢首轮完成时间的均值从 33.05 秒降至 30.56 秒，任务吞吐均值下降 3.9%。[实机时间线](docs/evidence/online-turn/coordination-50837754768/initial.svg)
 
-[在线用户回访与沙箱恢复实验](docs/ONLINE_TURNS.md)以 **C 组（指数衰减、回访先推理、工具按需恢复）** 为主基线。外置 Harness 完成 280 次 Ascend Qwen4 推理和 24 次 gVisor MEMORY 回访恢复。三会话竞争两槽位时，C 组较先恢复的 A 组更早获得工具参数，A 组的双轮任务吞吐最高。[逐次回访对照图](docs/evidence/online-turn/returns.svg)
+[在线用户回访与沙箱恢复实验](docs/ONLINE_TURNS.md)以 **C 组（指数衰减、回访先推理、工具按需恢复）** 为该实验的 Python 预算对照。外置 Harness 完成 280 次 Ascend Qwen4 推理和 24 次 gVisor MEMORY 回访恢复。三会话竞争两槽位时，C 组较先恢复的 A 组更早获得工具参数，A 组的双轮任务吞吐最高。[逐次回访对照图](docs/evidence/online-turn/returns.svg)
 
 **调度研究状态：`CONCLUDED / FROZEN`（2026-11-22）。** Native 准入、生产 v2、真实 MEMORY 测量与限定范围校准 DES 已交付。公开轨迹的后台进程生命周期证据与个人实验预算促成本阶段主动收敛，v3 未实现。[统一收敛结论](docs/SCHEDULING_RESEARCH_CONCLUSION.md) · [收尾交付与回归](docs/evidence/research-closure/2026-11-22/README.md)
 
