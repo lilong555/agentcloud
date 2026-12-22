@@ -15,15 +15,15 @@ MANIFEST = Path(__file__).with_name("flow_panel.json")
 PANEL = json.loads(MANIFEST.read_text())
 PROTOCOL = "swe-together-flow"
 LIMIT = 192
-RETIRE = 64
+RETIRE = 8
 # The preflight uses a distinct conversation and workspace.
 SCHEDULE = ((4, "DE"), (12, "ED"))
-PROBE = "wf900"
-INDEX_SHA = "926d0426ccfe8d6322574533e8934fc58b0a87cf41c6fc2bdffd30e14a582e54"
+PROBE = "wf901"
+INDEX_SHA = "10bea5aabc422753dc40d179932d29618e5f784f9dd90b7102de8b05642c5c14"
 
 
 def workspace(batch, index):
-    return f"wf{100 * (batch + 1) + index}"
+    return f"wf{100 * (batch + 5) + index}"
 
 
 def windows(source, edges):
@@ -125,7 +125,8 @@ def prepare():
     index = {}
     for i, spec in enumerate(PANEL["sessions"] + [PANEL["probe"]]):
         records = list(windows(source(spec), spec["edges"]))
-        records.append((-1, 0, records[0][2][:1], []))
+        # FINAL is a binding-control exchange. Keep code prompts and tools out of it.
+        records.append((-1, 0, [dict(role="user", content="Reply only with OK.")], []))
         sids = (
             [PROBE]
             if spec == PANEL["probe"]
@@ -137,14 +138,8 @@ def prepare():
                 for t, g, chat, tools in records
             ]
         first = index[sids[0]]
-        for sid in sids[1:]:
-            for a, b in zip(first, index[sid], strict=True):
-                require(
-                    (a["n"], a["prefix"]) == (b["n"], b["prefix"])
-                    and ids_for(a)[: ctx.BLOCK] != ids_for(b)[: ctx.BLOCK],
-                    "workspace length or prefix collision",
-                )
         print(spec["task"], len(first) - 1, first[0]["n"], flush=True)
+    print("Isolated workspace pairs", audit_workspaces(index), flush=True)
     data = compact(index).encode()
     (ROOT / "index.json").write_bytes(data)
     print("Index", sha(data), flush=True)
@@ -155,6 +150,37 @@ def ids_for(row):
     data = (ROOT / (row["key"] + ".ids")).read_bytes()
     require(len(data) == 4 * row["n"] and sha(data) == row["key"], "token digest")
     return array.array("I", data).tolist()
+
+
+def audit_workspaces(index):
+    """Check all four orderings against identical history and distinct first blocks."""
+    changes = 0
+    for i in range(len(PANEL["sessions"])):
+        rows = [index[workspace(b, i)] for b in range(len(SCHEDULE) * 2)]
+        for first, *others in zip(*rows, strict=True):
+            base = ids_for(first)
+            signatures = {tuple(base[: ctx.BLOCK])}
+            for row in others:
+                ids = ids_for(row)
+                require(
+                    all(
+                        first[k] == row[k]
+                        for k in ("n", "prefix", "turn", "gap_ms", "tools")
+                    )
+                    and ids[ctx.BLOCK :] == base[ctx.BLOCK :]
+                    and sum(
+                        a != b
+                        for a, b in zip(
+                            base[: ctx.BLOCK], ids[: ctx.BLOCK], strict=True
+                        )
+                    )
+                    == 1,
+                    "unexpected paired input difference",
+                )
+                signatures.add(tuple(ids[: ctx.BLOCK]))
+                changes += 1
+            require(len(signatures) == len(rows), "shared workspace prefix")
+    return changes
 
 
 def body_for(row):

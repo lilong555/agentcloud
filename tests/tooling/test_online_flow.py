@@ -109,6 +109,7 @@ class FlowTests(unittest.TestCase):
     def test_inventory(self):
         inventory = src.Inventory()
         self.assertEqual(len(inventory.rows), 582)
+        self.assertEqual(src.audit_workspaces(inventory.sessions), 435)
         for b in range(4):
             rows = [
                 r for i in range(20) for r in inventory.sessions[src.workspace(b, i)]
