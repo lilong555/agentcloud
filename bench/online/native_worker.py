@@ -197,15 +197,18 @@ async def serve(model_path, ledger, capacity):
             "finish_reason": "stop" if finish == "tool_calls" else finish,
         }
 
+    block_size = context_inputs.BLOCK if long_context else 16
     config = ModelRuntimeConfig()
     config.context_length = context_inputs.WINDOW if long_context else 8192
     # The logical worker ceiling is a test input, independent of vLLM memory.
     if long_context:
-        if not (context_inputs.WINDOW <= capacity <= 2097152 and capacity % 16 == 0):
+        if not (
+            context_inputs.WINDOW <= capacity <= 2097152 and capacity % block_size == 0
+        ):
             raise ValueError("invalid measured capacity")
     elif capacity not in (320, 8192, QUOTA, FULL_CAPACITY):
         raise ValueError("unknown admission boundary")
-    config.total_kv_blocks = capacity // 16
+    config.total_kv_blocks = capacity // block_size
     config.max_num_seqs = 2 if field else 8
     config.kv_event_publishing_enabled = False
     runtime = DistributedRuntime(
@@ -222,7 +225,7 @@ async def serve(model_path, ledger, capacity):
             model_path,
             MODEL,
             worker_type=WorkerType.Aggregated,
-            kv_cache_block_size=16,
+            kv_cache_block_size=block_size,
             runtime_config=config,
         )
         await endpoint.serve_endpoint(generate)

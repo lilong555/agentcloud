@@ -8,15 +8,24 @@ import sys
 import time
 
 from bench.online import audit, field, live, native
-from bench.online.context_inputs import PANEL, PROTOCOL, MANIFEST, LIMIT, load, sha
+from experiments.dynamo.native_mocker import binding, inference_headers
+from bench.online.context_inputs import (
+    BLOCK,
+    PANEL,
+    PROTOCOL,
+    MANIFEST,
+    LIMIT,
+    load,
+    sha,
+)
 from bench.online.live import require, save
 from bench.online.native_worker import text_hash
 from bench.online.qwen import MODEL
 from runtime.client import Client
 
 ROOT = live.OUT / "context"
-# vLLM 128K config: use the complete reported budget in 16-token logical blocks.
-CAPACITY = 1150349 // 16 * 16
+# vLLM 128K config: use the complete reported budget in whole attention cache blocks.
+CAPACITY = 1150349 // BLOCK * BLOCK
 PLAN = ((8, "DE"), (16, "ED"), (16, "DE"), (8, "ED"))
 STEP_MS = 250
 # First eligible gap per distinct TraceLab Claude development session, in source
@@ -46,6 +55,7 @@ def plan():
         plan=[list(x) for x in PLAN],
         gaps=[list(x) for x in GAPS],
         capacity=CAPACITY,
+        block_size=BLOCK,
         step_ms=STEP_MS,
         output_limit=LIMIT,
         manifest=sha(MANIFEST.read_bytes()),
@@ -108,6 +118,64 @@ def warm(stack, inputs, ledger, name, indices):
         )
         print("Verified warmup", name, i, checks[-1]["prompt"], flush=True)
     field.reconcile(checks, ledger_rows(ledger, start))
+
+
+def bound_probe(stack, inputs, ledger):
+    """Measure the long non-FINAL control receipt before provisioning gVisor."""
+    actor = binding("context-probe")
+    code, receipt = stack.control_call("bindings", actor)
+    require(code == 200 and receipt.get("inference_lease"), "native probe binding")
+    start = ledger.stat().st_size
+    checks = []
+    for phase in ("previous", "retire"):
+        key = PANEL[0][phase + "_sha256"]
+        code, resp = native.request(
+            stack.front,
+            "/v1/chat/completions",
+            dict(
+                model=MODEL,
+                messages=locator(key),
+                nvext={"token_data": inputs[key]},
+                temperature=0,
+                max_tokens=LIMIT,
+            ),
+            headers=inference_headers(receipt, phase == "retire"),
+            timeout=420,
+        )
+        require(code == 200, "native probe inference")
+        choice = resp["choices"][0]
+        checks.append(
+            dict(
+                digest=key,
+                prompt=resp["usage"]["prompt_tokens"],
+                output=resp["usage"]["completion_tokens"],
+                text_sha256=text_hash(choice["message"]["content"]),
+                finish=choice["finish_reason"],
+            )
+        )
+        if phase == "previous":
+            code, obs = stack.control_call("session", actor)
+            require(
+                code == 200 and obs["snapshot"]["program_present"],
+                "missing bound program",
+            )
+            cache = obs["snapshot"]["cache_candidates"]
+            size = len(json.dumps(obs, separators=(",", ":")).encode())
+            proof = dict(
+                prompt=len(inputs[key]),
+                control_bytes=size,
+                block_size=cache["block_size_tokens"],
+                hashes=len(cache.get("sequence_hashes") or []),
+            )
+            save(ledger.with_name("control-size.json"), proof)
+            print("Bound receipt", proof, flush=True)
+            require(
+                size < 65536 and proof["block_size"] == BLOCK,
+                "control receipt size or block geometry",
+            )
+    field.reconcile(checks, ledger_rows(ledger, start))
+    code, final = stack.control_call("finalize", actor)
+    require(code == 200 and final["finalized"], "probe retirement")
 
 
 def ledger_rows(ledger, offset):
@@ -270,7 +338,8 @@ def main():
         with native.frontend(
             live.OUT / "context-check", CAPACITY, private, PROTOCOL
         ) as params:
-            warm(*params, "probe", [0, 7])
+            bound_probe(*params)
+            warm(*params, "probe", [7])
         return
     save(ROOT / "plan.json", dict(**plan(), commit=os.environ["GITHUB_SHA"]))
     results = []

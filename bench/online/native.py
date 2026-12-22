@@ -46,6 +46,7 @@ def frontend(folder, capacity, private, original_ids):
                 control_port=18081,
                 runtime_dir=path,
                 max_model_len=context_inputs.WINDOW if long_context else 8192,
+                kv_cache_block_size=context_inputs.BLOCK if long_context else 16,
             ),
             path,
         )

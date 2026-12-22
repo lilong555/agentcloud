@@ -23,6 +23,8 @@ MODEL_FILES = {
 }
 LIMIT = 64
 WINDOW = 131072
+# Effective attention cache block from vLLM cache_config_info (hybrid model).
+BLOCK = 2048
 PROTOCOL = "swe-together-128k"
 PHASES = ("previous", "return", "retire")
 

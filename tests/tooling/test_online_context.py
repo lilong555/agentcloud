@@ -19,7 +19,10 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(all(r["before"] < r["tokens"] <= 131072 - 1024 for r in p))
         self.assertEqual(sum(r["tokens"] for r in p[:8]), 727009)
         self.assertEqual(sum(r["tokens"] for r in p), 1210759)
-        self.assertEqual(run.CAPACITY, 1150336)
+        self.assertEqual(run.BLOCK, 2048)
+        self.assertEqual(run.CAPACITY, 1148928)
+        self.assertEqual(run.CAPACITY % run.BLOCK, 0)
+        self.assertLess(run.PANEL[0]["before"] // run.BLOCK * 21 + 8192, 65536)
         for n in (8, 16):
             self.assertLessEqual(
                 max(Counter(x["repo"] for x in p[:n]).values()), n // 4
