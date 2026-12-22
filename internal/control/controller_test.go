@@ -137,12 +137,15 @@ func TestGateDrainAndDuplicateInFlightTool(t *testing.T) {
 	if err != nil || duplicate.Status != "RUNNING" {
 		t.Fatalf("duplicate result: %v %v", duplicate, err)
 	}
-	checkpoint := make(chan *Manifest, 1)
-	checkpointErr := make(chan error, 1)
+	type checkpointResult struct {
+		session  *Session
+		manifest *Manifest
+		err      error
+	}
+	checkpoint := make(chan checkpointResult, 1)
 	go func() {
-		_, m, e := c.Lifecycle(context.Background(), "tenant-a", s.SessionID, "checkpoint", LifecycleRequest{OperationID: "safe-point", ExpectedEpoch: s.Epoch})
-		checkpoint <- m
-		checkpointErr <- e
+		atCommit, m, e := c.Lifecycle(context.Background(), "tenant-a", s.SessionID, "checkpoint", LifecycleRequest{OperationID: "safe-point", ExpectedEpoch: s.Epoch})
+		checkpoint <- checkpointResult{atCommit, m, e}
 	}()
 	waitFor(t, func() bool { state, _ := c.Get("tenant-a", s.SessionID); return state.Gate == "CLOSED" })
 	_, err = c.Tool(context.Background(), "tenant-a", s.SessionID, ToolRequest{ID: "late-upload", Epoch: s.Epoch, Kind: "file_write", Path: "upload", Content: "late"})
@@ -159,16 +162,32 @@ func TestGateDrainAndDuplicateInFlightTool(t *testing.T) {
 	if err := <-toolErr; err != nil {
 		t.Fatal(err)
 	}
-	m := <-checkpoint
-	if err := <-checkpointErr; err != nil {
-		t.Fatal(err)
+	committed := <-checkpoint
+	if committed.err != nil {
+		t.Fatal(committed.err)
 	}
+	m := committed.manifest
 	if backend.calls.Load() != 1 || r.Sequence != m.ReceiptWatermark || m.State != "COMMITTED" {
 		t.Fatalf("invalid drain result: calls=%d receipt=%v manifest=%v", backend.calls.Load(), r, m)
 	}
-	after, _ := c.Get("tenant-a", s.SessionID)
+	// The rejected write registers a return demand. The live session can
+	// already be resuming when the checkpoint caller receives its result.
+	after := committed.session
 	if after.Gate != "CLOSED" || after.State != "CHECKPOINTED" {
 		t.Fatalf("safe-point admission reopened: %s %s", after.Gate, after.State)
+	}
+	waitFor(t, func() bool {
+		current, err := c.Get("tenant-a", s.SessionID)
+		return err == nil && current.State == "RUNNING" && current.Gate == "OPEN" && current.Epoch == s.Epoch+1
+	})
+	current, err := c.Get("tenant-a", s.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	demand := current.ReturnDemands["late-upload"]
+	if demand == nil || demand.Status != "COMPLETED" || demand.ResultEpoch != current.Epoch ||
+		current.Tools["late-upload"] != nil || backend.calls.Load() != 1 {
+		t.Fatalf("expected a return without replaying the denied tool: %+v", demand)
 	}
 }
 
