@@ -6,7 +6,7 @@ on:
     inputs:
       stage:
         type: choice
-        options: [probe, smoke, paired, coordination, varied, native]
+        options: [probe, smoke, paired, coordination, varied, native, field]
         default: probe
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
       GOMAXPROCS: '2'
       GOFLAGS: '-p=2'
       LIFECYCLE_KV_WHEEL_RUN_ID: '50967199893'
-      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-native]') && 'native') || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
+      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-field]') && 'field') || (contains(github.event.head_commit.message, '[online-native]') && 'native') || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,22 +46,22 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify Runner to Qwen4 with authenticated SSE
-        if: env.STAGE != 'native'
+        if: env.STAGE != 'native' && env.STAGE != 'field'
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
       - uses: astral-sh/setup-uv@v7
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'native'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'native' || env.STAGE == 'field'
       - name: Validate inputs and install the locked DeerFlow adapter
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'field'
         run: |
           python3 -m unittest discover -s tests/tooling -p test_online_turn.py -v
           bash adapters/deerflow/setup.sh
       - name: Verify fixed HumanEval dataset and prompt inventory
-        if: env.STAGE == 'varied' || env.STAGE == 'native'
+        if: env.STAGE == 'varied' || env.STAGE == 'native' || env.STAGE == 'field'
         run: python3 -m bench.online.workloads --fetch
       - name: Authenticate pinned native wheel run
-        if: env.STAGE == 'native'
+        if: env.STAGE == 'native' || env.STAGE == 'field'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -71,14 +71,14 @@ jobs:
             .head_branch=="experiment/online-turn" and .head_sha=="5646482f600242384ee4c47ae23230c9ba0e98c5"'
           python3 scripts/upstream.py --fetch dynamo
       - uses: actions/download-artifact@v4
-        if: env.STAGE == 'native'
+        if: env.STAGE == 'native' || env.STAGE == 'field'
         with:
           name: kv-event-wheel
           path: artifacts/kv-event-wheel
           run-id: ${{ env.LIFECYCLE_KV_WHEEL_RUN_ID }}
           github-token: ${{ github.token }}
       - name: Verify native classifier source and installed extension
-        if: env.STAGE == 'native'
+        if: env.STAGE == 'native' || env.STAGE == 'field'
         run: |
           python3 -m experiments.dynamo.lifecycle_kv_mocker verify-wheel --output-dir artifacts/online/wheel
           uv venv --python 3.12 .venv-dynamo
@@ -94,6 +94,13 @@ jobs:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
           AGENTCLOUD_ONLINE_IDS: ${{ secrets.AGENTCLOUD_ONLINE_IDS }}
         run: python3 -u -m bench.online.native --preflight
+      - name: Verify frozen tool and text streams on the native worker
+        if: env.STAGE == 'field'
+        timeout-minutes: 5
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
+          AGENTCLOUD_ONLINE_IDS: ${{ secrets.AGENTCLOUD_ONLINE_IDS }}
+        run: python3 -u -m bench.online.field --preflight
       - name: Prepare x86 gVisor MEMORY and two placement slots
         if: env.STAGE != 'probe'
         run: |
@@ -102,7 +109,7 @@ jobs:
           bash scripts/ci_live_prepare.sh
           python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 896
       - name: Verify turn-only release and Qwen inference against a sleeping Actor
-        if: env.STAGE != 'probe' && env.STAGE != 'native'
+        if: env.STAGE != 'probe' && env.STAGE != 'native' && env.STAGE != 'field'
         timeout-minutes: 7
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
@@ -114,6 +121,13 @@ jobs:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
           AGENTCLOUD_ONLINE_IDS: ${{ secrets.AGENTCLOUD_ONLINE_IDS }}
         run: python3 -u -m bench.online.native
+      - name: Run whole-worker and tenant-quota native user pairs
+        if: env.STAGE == 'field'
+        timeout-minutes: 85
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
+          AGENTCLOUD_ONLINE_IDS: ${{ secrets.AGENTCLOUD_ONLINE_IDS }}
+        run: adapters/deerflow/.venv/bin/python -u -m bench.online.field
       - name: Replay matched user returns with shared model and execution limits
         if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied'
         timeout-minutes: 85

@@ -105,6 +105,7 @@ def run_one(
     begin,
     queued_inference=False,
     profile=None,
+    native_route=None,
 ):
     from adapters.deerflow.provider import (
         AgentCloudSandbox,
@@ -121,7 +122,12 @@ def run_one(
     sid = folder.name + "-s" + str(index)
     initial = begin + index * (profile["step_ms"] / 1000 if profile else 0.05)
     time.sleep(max(0, initial - time.time()))
-    state = create(shared, sid, queued_inference=queued_inference)
+    state = create(
+        shared,
+        sid,
+        queued_inference=queued_inference,
+        group=native_route.group if native_route else "",
+    )
     epoch = state["epoch"]
     box = AgentCloudSandbox(sid, shared, epoch)
     identity = None
@@ -151,6 +157,10 @@ def run_one(
         direct = i == 0
         if turn and direct:
             origin = turns[0]["end"] + gap / 1e9
+            if native_route:
+                # Sample inside the observed gap, without extending the user's think time.
+                time.sleep(max(0, origin - 1 - time.time()))
+                task["idle_snapshot"] = native_route.idle(shared, sid)
             time.sleep(max(0, origin - time.time()))
             idle(shared, sid, epoch, "END", idle_id)
             state = wait_state(shared, sid, {"SUSPENDED", "RUNNING"})
@@ -166,25 +176,35 @@ def run_one(
         logical = f"{sid}-t{turn}-{i}"
         last = human or not tools
         capture = [] if human else None
-        q, reason = budget.acquire(sid, counts[key], direct)
-        response = invoke(
-            shared,
-            sid,
-            epoch,
-            logical,
-            msgs,
-            limit,
-            tools=None if human else TOOLS,
-            capture=capture,
-        )
-        actual = response["prompt"] + response["output"]
-        budget.finish(sid, actual, terminal=turn == 1 and last)
+        if native_route:
+            require(budget is None and not human, "native admission must be exclusive")
+            expected = len(native_route.inputs[key])
+            response = native_route.call(
+                shared, sid, epoch, logical, msgs, limit, key, turn == 1 and last
+            )
+            q = response["admission_ms"] / 1000
+            reason = "waiting" if response["waiting_seen"] else "active"
+        else:
+            expected = counts[key]
+            q, reason = budget.acquire(sid, expected, direct)
+            response = invoke(
+                shared,
+                sid,
+                epoch,
+                logical,
+                msgs,
+                limit,
+                tools=None if human else TOOLS,
+                capture=capture,
+            )
+            actual = response["prompt"] + response["output"]
+            budget.finish(sid, actual, terminal=turn == 1 and last)
         require(
-            response["prompt"] == counts[key],
+            response["prompt"] == expected,
             "tokenizer mismatch for "
             + key[:10]
             + " expected "
-            + str(counts[key])
+            + str(expected)
             + " observed "
             + str(response["prompt"]),
         )

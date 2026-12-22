@@ -12,7 +12,15 @@ import time
 
 from bench.online import live
 from bench.online.live import require, save
-from bench.online.native_worker import LIMIT, VOCAB, IDS_SHA, verified_ids, text_hash
+from bench.online.native_worker import (
+    LIMIT,
+    VOCAB,
+    IDS_SHA,
+    read_ids,
+    text_hash,
+    FULL_CAPACITY,
+    QUOTA,
+)
 from bench.online.qwen import MODEL
 from bench.online.workloads import digest, messages
 from experiments.dynamo.native_mocker import Stack, PYTHON, ROOT, request
@@ -21,7 +29,7 @@ from runtime.client import CloudError
 
 @contextmanager
 def frontend(folder, capacity, private, original_ids):
-    inputs = verified_ids(json.loads(original_ids))
+    inputs = read_ids(original_ids, capacity in (FULL_CAPACITY, QUOTA))
     folder.mkdir(parents=True, exist_ok=True)
     ledger = (folder / "upstream.jsonl").resolve()
     ledger.write_text("")
