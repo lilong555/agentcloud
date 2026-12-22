@@ -1,6 +1,38 @@
 # 原生 ThunderAgent 与在线沙箱的生命周期联动
 
-在线 Agent 的一次回访可以先请求模型，等到产生文件或命令需求再恢复沙箱。AgentCloud 把这项能力和压力回收同时交给两组。本次考察同一个 Rust 准入器在收到可信的沙箱状态后，如何释放空闲会话的逻辑额度，同时为正在推理的请求保留完整额度。
+**在 320 Token 的受控逻辑上限下，沙箱反馈让一个原本要等待约 10 秒的请求直接获得准入。** 该请求从 Go 派发到首段正文用时由 10.505 秒降至 0.599 秒。上限为 8,192 Token 时，两组都能直接放行。每个组合只有一条竞争请求，结论针对准入机制。
+
+[实机运行 50973003353](https://github.com/lilong555/agentcloud/actions/runs/50973003353) · [运行源码 e2fc0db](https://github.com/lilong555/agentcloud/commit/e2fc0dbf085201904a5587d03636aad5a3c604eb) · [原生回执与请求记录](evidence/online-turn/native-50973003353/summary.json) · [vLLM 对账](evidence/online-turn/native-50973003353/audit.json) · [Runner 清理](evidence/online-turn/native-50973003353/runner-cleanup.json)
+
+## 准入与首段正文
+
+竞争请求的输入固定为 172 Token。四次请求都在沙箱等待容量时派发，Rust 准入等待计入首段正文耗时。最后一列用正文到达时间减去沙箱就绪时间，负值表示提前收到正文。
+
+| 逻辑上限 | 调度 | Rust 准入等待 | 派发至首段正文 | 首段正文相对沙箱就绪 |
+|---:|---|---:|---:|---:|
+| 8,192 | D 独立 | 0.188 ms | 0.991 s | −4.368 s |
+| 8,192 | E 联动 | 0.183 ms | 0.982 s | −8.349 s |
+| 320 | D 独立 | 10,001.959 ms | 10.505 s | +5.548 s |
+| 320 | E 联动 | 0.203 ms | 0.599 s | −4.255 s |
+
+首个会话已有 180 个输入和 32 个输出 Token。D 在等待用户时保留 212 个额度，连同新请求共需 384，超过 320。E 收到有效空闲信号后将 212 按 0.1 倍向下取整为 21，同一请求只需 193。小上限下仅 D 观测到该请求进入原生等待队列，等待时长与 10 秒超时恢复参数吻合。这里的 320 是为触发调度分支而设置的逻辑上限，远端推理服务的显存和上下文配置保持不变。
+
+| 主会话时间线 | D 逻辑 Token | E 逻辑 Token |
+|---|---:|---:|
+| 首次生成完成 | 212 | 212 |
+| 已交付整轮，等待用户 | 212 | 21 |
+| MEMORY 挂起完成 | 212 | 0 |
+| 沙箱仍挂起，回访请求正在推理 | 170 | 170 |
+| 回访生成完成，尚未恢复 | 202 | 0 |
+| 工具触发恢复，正常运行 | 202 | 202 |
+
+两种容量下都取得了相同的记账序列。回访正在推理时，E 的快照同时报告 `state=SUSPENDED` 和 `execution_multiplier=0`，原生 `Reasoning` 阶段仍按 170 Token 全额记账。生成结束后，只有 `Acting` 重新获得折扣。
+
+四批共 20 次模型调用，12 次普通请求、8 次 FINAL，预检另计。每批 806 个输入和 160 个输出 Token，全部与服务端计数匹配。20 次均达到 32 Token 输出上限。前缀缓存查询 3,224 Token、命中 0，抢占 0 次。四次挂起期间的写入都被拦截，四次恢复均通过内存核验和旧代次拒绝检查。12 个 Actor、16 个 Tag 均有删除或已不存在回执，每批原生绑定归零。
+
+### 证据范围
+
+[联通检查 50969366096](https://github.com/lilong555/agentcloud/actions/runs/50969366096)完成 8 次请求，其中竞争请求带有 FINAL 标记，仅用于验证链路。[运行 50971147796](https://github.com/lilong555/agentcloud/actions/runs/50971147796)完成 20 次请求并清理，摘要缺少 `program_present` 字段，离线审计失败。以上两次均排除在表格之外。表中结果来自独立完整复验。采样等待状态生效后才推进下一步，测量范围为固定步骤下的单次请求。常规流量中的端到端吞吐与 SLO 达标率仍需独立评估。
 
 ## 执行路径
 
@@ -68,3 +100,17 @@ python3 -m bench.online.native_worker inputs |
 ```
 
 `GET /v1/sessions/{id}/native` 返回按租户鉴权的快照。控制器以模型尝试 ID 关联 Rust 准入历史，再用 Worker 收到的模型用量与正文摘要检查唯一性。准入等待从 Rust 分类器接收请求计到放行，控制器首片段从 Go 选中请求计到收到第一段非空正文。沙箱就绪则由真实准入回执单独计时。
+
+直接运行 `python3 -m unittest discover -s tests/tooling -p test_online_native.py` 可复核仓库内的分组、预算、时间与清理分母。完整复算使用原始 Actions 制品和独立服务采样，两者的摘要见[归档清单](evidence/online-turn/native-50973003353/SHA256SUMS)。在仓库根目录将 `ARCHIVE` 指向这两个文件所在的目录。
+
+```bash
+ID=50973003353
+E="$PWD/docs/evidence/online-turn/native-$ID"
+(cd "$ARCHIVE" && sha256sum -c "$E/SHA256SUMS")
+unzip -qn "$ARCHIVE/online-turn-native.zip" -d "artifacts/native-$ID"
+gzip -dc "$ARCHIVE/qwen-$ID.jsonl.gz" > "artifacts/qwen-$ID.jsonl"
+python3 -m bench.online.native_audit "artifacts/native-$ID" \
+  --metrics "artifacts/qwen-$ID.jsonl" --out "artifacts/native-$ID-joined.json"
+cmp "$E/summary.json" "artifacts/native-$ID/native/summary.json"
+cmp "$E/audit.json" "artifacts/native-$ID-joined.json"
+```

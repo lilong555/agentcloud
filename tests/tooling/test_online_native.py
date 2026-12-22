@@ -4,10 +4,43 @@ import tempfile
 import unittest
 
 from bench.online.native import budget_receipt, match_stream, verify_budget
+from bench.online.native_audit import check_trial
 from bench.online.native_worker import output_ids, text_hash
 
 
 class OnlineNativeTests(unittest.TestCase):
+    def test_native_evidence(self):
+        root = Path("docs/evidence/online-turn/native-50973003353")
+        summary = json.loads((root / "summary.json").read_text())
+        audit = json.loads((root / "audit.json").read_text())
+        cleanup = json.loads((root / "runner-cleanup.json").read_text())
+        self.assertEqual(cleanup["status"], "passed")
+        self.assertEqual(cleanup["remaining_containers"], [])
+        self.assertEqual(cleanup["github_run_id"], audit["run"])
+        self.assertEqual(summary["commit"], audit["commit"])
+        self.assertEqual(audit["matched_attempts"], 20)
+        self.assertCountEqual(
+            [(t["logical_capacity"], t["group"]) for t in summary["trials"]],
+            [(capacity, group) for capacity in (320, 8192) for group in ("D", "E")],
+        )
+        attempts = set()
+        for trial, counts in zip(summary["trials"], audit["trials"], strict=True):
+            check_trial(trial)
+            calls = trial["calls"]
+            attempts.update(x["attempt"] for x in calls)
+            for key in ("logical_capacity", "group"):
+                self.assertEqual(trial[key], counts[key])
+            self.assertEqual(counts["competing_admission_ms"], calls[1]["admission_ms"])
+            self.assertEqual(counts["waiting_seen"], calls[1]["waiting_seen"])
+            self.assertEqual(counts["cleanup_receipts"], 7)
+            self.assertEqual(counts["service"]["status"], "counts_matched")
+            deltas = counts["service"]["deltas"]
+            self.assertEqual(deltas["prompt_tokens_total"], counts["prompt"])
+            self.assertEqual(deltas["generation_tokens_total"], counts["output"])
+            for key in ("prompt", "output"):
+                self.assertEqual(sum(c[key] for c in calls), counts[key])
+        self.assertEqual(len(attempts), audit["matched_attempts"])
+
     def test_token_identity_and_stream_correspondence(self):
         def choice(token):
             return dict(logprobs=dict(content=[dict(token=token)]))
