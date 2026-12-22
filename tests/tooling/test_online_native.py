@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from bench.online.native import match_stream, verify_budget
+from bench.online.native import budget_receipt, match_stream, verify_budget
 from bench.online.native_worker import output_ids, text_hash
 
 
@@ -47,7 +47,12 @@ class OnlineNativeTests(unittest.TestCase):
             sequence=2,
             logical_budget_tokens=21,
         )
+        row = json.loads(json.dumps(budget_receipt(row)))
         self.assertTrue(verify_budget(row, "PARKED", 0.1))
+        for key in ("program_present", "session_active_requests"):
+            partial = row.copy()
+            del partial[key]
+            self.assertFalse(verify_budget(partial, "PARKED", 0.1))
         for invalid in (
             dict(phase="Reasoning"),
             dict(lifecycle="Paused"),

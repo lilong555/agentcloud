@@ -47,3 +47,24 @@ flowchart LR
 推理经[受限 Worker](../bench/online/native_worker.py)发往已有的 Qwen4-35B-A3B 服务。固定使用 HumanEval 的第 0、1、2、6 题，输入来自服务端同模板预分词。Dynamo 通过 `nvext.token_data` 接收真实 Token ID，Worker 只接受冻结清单中的完整序列。返回流带有原始 Token ID 和服务端解码正文。对账逐次核对正文摘要、输入和输出数量、结束原因和原生准入尝试 ID。温度为 0，关闭思考，每次最多生成 32 Token。题目用于检查推理和状态传播，任务正确率另见[可执行答案实验](ONLINE_WORKLOADS.md)。
 
 每组 5 次调用，包含 3 次普通推理和 2 次 FINAL。竞争请求固定为第三个会话首次发出的普通请求。两个上限分别对应 512 和 20 个 16 Token 逻辑块，分别按 D→E、E→D 运行。小上限专门构造准入边界。物理 KV 仍由远端 vLLM 管理，前缀缓存沿用服务配置。Dynamo Worker 未接入远端 KV 事件。每格一次，只解释链路与机制，生产并发容量、缓存命中提升和吞吐收益需要独立证据。
+
+## 复现与核验
+
+[实机工作流](../.github/workflows/online-turn.yml)的 `native` 阶段只在实验分支执行。启用 `--turn-idle-ttl=30s`、`--external-queued-inference` 和 `--external-suspended-inference`。模型地址指向本机 Dynamo Frontend，控制地址指向同一主机的已认证控制端口，远端模型密钥只提供给受限 Worker。实验的 `--enable-experiment-controls` 用于选择控制器的 D、E 两组。在正常在线模式下，配置原生桥且省略实验组即启用状态反馈。
+
+- [原生构建](https://github.com/lilong555/agentcloud/actions/runs/50967199893)使用 [Dynamo 锁定源及补丁](../integrations/dynamo/manifest.json)。工作流校验构建来源、补丁文件、wheel 与已安装原生扩展的摘要。制品过期时可用 [wheel 工作流](../.github/workflows/kv-event-wheel.yml)按相同清单重建，固定新构建的运行号与提交。
+- 输入通过预分词服务获取，服务端只接收已公开的固定题目。下列命令从仓库根目录生成输入清单。运行器核验清单摘要和各题长度，原文与生成答案都留在实验环境。
+- `AGENTCLOUD_ONLINE_IDS` 是下列命令生成的 JSON。`AGENTCLOUD_ONLINE_QWEN4` 是 HTTPS v1 基址与访问凭据组成的二元 JSON 数组。两项仅供运行时注入，工作流使用 `[online-native]` 提交标记触发，原生前端预检通过后才分配沙箱。
+- [观测脚本](../bench/online/observe.py)在推理服务所在机器只读采样。对照结束后按请求数、输入和输出 Token 数与结束原因匹配计数窗口。计数不一致的窗口保留为全局观测。
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -p artifacts/online-private
+python3 -m bench.online.workloads --fetch
+python3 -m bench.online.native_worker inputs |
+  ssh -T cannlab "python3 -c '$(cat bench/online/tokenize.py)' --ids" \
+  > artifacts/online-private/ids.json
+```
+
+`GET /v1/sessions/{id}/native` 返回按租户鉴权的快照。控制器以模型尝试 ID 关联 Rust 准入历史，再用 Worker 收到的模型用量与正文摘要检查唯一性。准入等待从 Rust 分类器接收请求计到放行，控制器首片段从 Go 选中请求计到收到第一段非空正文。沙箱就绪则由真实准入回执单独计时。

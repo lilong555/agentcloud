@@ -169,20 +169,39 @@ def native(c, sid):
     return c.call("GET", c.path(sid) + "/native")
 
 
+def budget_receipt(snapshot):
+    """The online gate and the artifact auditor consume the same projection."""
+    row = {
+        key: snapshot[key]
+        for key in (
+            "program_present",
+            "state",
+            "sequence",
+            "fresh",
+            "phase",
+            "lifecycle",
+            "baseline_tokens",
+            "logical_budget_tokens",
+            "execution_multiplier",
+        )
+    }
+    # The Go uint64 session counter uses omitempty for zero.
+    row["session_active_requests"] = snapshot.get("session_active_requests", 0)
+    return row
+
+
 def verify_budget(snapshot, state, multiplier):
     base = snapshot["baseline_tokens"]
     return (
-        snapshot["program_present"]
+        snapshot.get("program_present") is True
         and snapshot["phase"] == "Acting"
         and snapshot["lifecycle"] == "Active"
         and base
-        and not snapshot.get("session_active_requests")
+        and snapshot.get("session_active_requests") == 0
         and snapshot["state"] == state
         and snapshot["fresh"] == bool(state)
         and (snapshot["sequence"] > 0) == bool(state)
-        and (
-            snapshot["execution_multiplier"] == multiplier if state else multiplier == 1
-        )
+        and snapshot["execution_multiplier"] == multiplier
         and snapshot["logical_budget_tokens"] == int(base * multiplier)
     )
 
@@ -193,7 +212,7 @@ def observe(c, actor, report, label, state, multiplier):
     deadline = time.monotonic() + 7
     while True:
         receipt = native(c, actor["session_id"])
-        snapshot = receipt["snapshot"]
+        snapshot = budget_receipt(receipt["snapshot"])
         binding = receipt["binding"]
         require(
             binding["actor_uid"] == actor["actor_uid"]
@@ -209,19 +228,7 @@ def observe(c, actor, report, label, state, multiplier):
                 f"{label}: phase={snapshot['phase']} state={snapshot['state']} weight={snapshot['execution_multiplier']} budget={snapshot['logical_budget_tokens']}"
             )
         time.sleep(0.06)
-    report["states"][label] = {
-        k: snapshot[k]
-        for k in (
-            "state",
-            "sequence",
-            "fresh",
-            "phase",
-            "lifecycle",
-            "baseline_tokens",
-            "logical_budget_tokens",
-            "execution_multiplier",
-        )
-    }
+    report["states"][label] = snapshot
     print(report["group"], label, report["states"][label], flush=True)
     return dict(
         receipt["binding"],
