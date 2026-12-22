@@ -85,8 +85,9 @@ def reconcile(rows, upstream):
 
 
 class Route:
-    def __init__(self, group, inputs):
+    def __init__(self, group, inputs, *, long_context=False):
         self.group, self.inputs = group, inputs
+        self.long_context = long_context
 
     def idle(self, c, sid):
         snap = budget_receipt(native(c, sid)["snapshot"])
@@ -125,6 +126,7 @@ class Route:
             capture=content,
             terminal=terminal,
             on_dispatch=None if terminal else sample,
+            **({"timeout": 435, "poll_interval": 0.25} if self.long_context else {}),
         )
         snap = native(c, sid)["snapshot"]
         events = [

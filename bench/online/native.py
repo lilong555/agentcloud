@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from bench.online import live
+from bench.online import context_inputs
 from bench.online.live import require, save
 from bench.online.native_worker import (
     LIMIT,
@@ -29,13 +30,25 @@ from runtime.client import CloudError
 
 @contextmanager
 def frontend(folder, capacity, private, original_ids):
-    inputs = read_ids(original_ids, capacity in (FULL_CAPACITY, QUOTA))
+    long_context = original_ids == context_inputs.PROTOCOL
+    if long_context:
+        inputs = {k: v["ids"] for k, v in context_inputs.load().items()}
+    else:
+        inputs = read_ids(original_ids, capacity in (FULL_CAPACITY, QUOTA))
     folder.mkdir(parents=True, exist_ok=True)
     ledger = (folder / "upstream.jsonl").resolve()
     ledger.write_text("")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
-        stack = Stack(Namespace(port=18080, control_port=18081, runtime_dir=path), path)
+        stack = Stack(
+            Namespace(
+                port=18080,
+                control_port=18081,
+                runtime_dir=path,
+                max_model_len=context_inputs.WINDOW if long_context else 8192,
+            ),
+            path,
+        )
 
         def worker(model, env):
             # Both directions bypass the bootstrap tokenizer. Dynamo validates

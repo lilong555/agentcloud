@@ -180,7 +180,13 @@ def cleanup(client, temp, path):
 
 @contextmanager
 def coordinator(
-    folder, detached, *, ttl_only=False, queued_inference=False, native=None
+    folder,
+    detached,
+    *,
+    ttl_only=False,
+    queued_inference=False,
+    native=None,
+    model_timeout=100,
 ):
     folder.mkdir(parents=True, exist_ok=True)
     base, key = (native.front, "") if native else credentials()
@@ -216,7 +222,7 @@ def coordinator(
             "--model-concurrency",
             "8",
             "--model-timeout",
-            "100s",
+            f"{model_timeout}s",
             "--turn-idle-ttl",
             f"{TTL}s",
             "--substrate-ca",
@@ -379,6 +385,8 @@ def invoke(
     token_ids=None,
     terminal=False,
     on_dispatch=None,
+    timeout=110,
+    poll_interval=0.045,
 ):
     payload = dict(
         model=MODEL,
@@ -402,7 +410,7 @@ def invoke(
         )
     else:
         c.request(sid, request, payload)
-    deadline = time.monotonic() + 110
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         r = c.get_request(sid, request)
         if on_dispatch and r["status"] == "DISPATCHING":
@@ -435,7 +443,7 @@ def invoke(
             r["status"] in ("PENDING", "DISPATCHING"),
             "Qwen request failed: " + r["status"],
         )
-        time.sleep(0.045)
+        time.sleep(poll_interval)
     raise TimeoutError("upstream completion timeout")
 
 

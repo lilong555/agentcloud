@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 from bench.online.qwen import MODEL, credentials
+from bench.online import context_inputs
 from bench.online.workloads import COUNTS, FIXED, TOOLS, digest, messages, sequence
 
 PANEL = (("he-0", 0), ("he-0", 1), ("he-1", 0), ("he-2", 0))
@@ -99,11 +100,18 @@ async def serve(model_path, ledger, capacity):
     from dynamo.runtime import DistributedRuntime
 
     base, key = credentials()
-    field = capacity in (FULL_CAPACITY, QUOTA)
+    raw = os.environ.pop("AGENTCLOUD_ONLINE_IDS")
+    long_context = raw == context_inputs.PROTOCOL
+    field = capacity in (FULL_CAPACITY, QUOTA) or long_context
     limit = FIELD_LIMIT if field else LIMIT
-    ids = read_ids(os.environ.pop("AGENTCLOUD_ONLINE_IDS"), field)
+    if long_context:
+        reviewed = context_inputs.load()
+        ids = {k: v["ids"] for k, v in reviewed.items()}
+        inputs = {k: {"messages": v["messages"]} for k, v in reviewed.items()}
+    else:
+        ids = read_ids(raw, field)
+        inputs = prompts(field)
     registry = {tuple(v): k for k, v in ids.items()}
-    inputs = prompts(field)
 
     async def generate(request, context):
         # This worker recognizes exact token sequences only. Never forward
@@ -190,9 +198,12 @@ async def serve(model_path, ledger, capacity):
         }
 
     config = ModelRuntimeConfig()
-    config.context_length = 8192
+    config.context_length = context_inputs.WINDOW if long_context else 8192
     # The logical worker ceiling is a test input, independent of vLLM memory.
-    if capacity not in (320, 8192, QUOTA, FULL_CAPACITY):
+    if long_context:
+        if not (context_inputs.WINDOW <= capacity <= 2097152 and capacity % 16 == 0):
+            raise ValueError("invalid measured capacity")
+    elif capacity not in (320, 8192, QUOTA, FULL_CAPACITY):
         raise ValueError("unknown admission boundary")
     config.total_kv_blocks = capacity // 16
     config.max_num_seqs = 2 if field else 8
@@ -201,7 +212,9 @@ async def serve(model_path, ledger, capacity):
         asyncio.get_running_loop(), "file", "tcp", event_plane="zmq"
     )
     endpoint = runtime.endpoint(os.environ["DYN_NAMESPACE"] + ".qwen.generate")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=85)) as client:
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=360 if long_context else 85)
+    ) as client:
         await register_model(
             ModelInput.Tokens,
             ModelType.Chat,
