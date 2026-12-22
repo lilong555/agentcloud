@@ -11,12 +11,14 @@ class ContextTests(unittest.TestCase):
     def test_profile(self):
         p = run.PANEL
         self.assertEqual(len({r["source_sha256"] for r in p}), 16)
-        self.assertEqual(sum(r["tokens"] for r in p[:8]), 723405)
-        self.assertEqual(sum(r["tokens"] for r in p), 1204033)
+        self.assertEqual(sum(r["bare_tokens"] for r in p[:8]), 723405)
+        self.assertEqual(sum(r["bare_tokens"] for r in p), 1204033)
         self.assertEqual(
             len({r[phase + "_sha256"] for r in p for phase in source.PHASES}), 48
         )
         self.assertTrue(all(r["before"] < r["tokens"] <= 131072 - 1024 for r in p))
+        self.assertEqual(sum(r["tokens"] for r in p[:8]), 727009)
+        self.assertEqual(sum(r["tokens"] for r in p), 1210759)
         self.assertEqual(run.CAPACITY, 1150336)
         for n in (8, 16):
             self.assertLessEqual(
@@ -52,6 +54,9 @@ class ContextTests(unittest.TestCase):
         )
         self.assertEqual(chat[2]["tool_call_id"], "a")
         self.assertEqual(chat[2]["content"], "data")
+        self.assertNotIn("tools", source.body(chat[:1]))
+        self.assertEqual(source.schemas(chat[:-2]), source.schemas(chat))
+        self.assertEqual(source.body(chat)["tools"][0]["function"]["name"], "read")
         with self.assertRaises(ValueError):
             source.project(
                 chat[:1]
@@ -72,6 +77,15 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(a["messages"], b["messages"][:-2])
             self.assertEqual(c["messages"], b["messages"][:1])
             self.assertTrue(run.record_body(entry, raw))
+            self.assertTrue(source.schemas(a["messages"]))
+            self.assertEqual(
+                source.schemas(a["messages"]), source.schemas(b["messages"])
+            )
+            self.assertNotIn("tools", source.body(c["messages"]))
+            self.assertEqual(
+                entry["tokens"] - entry["bare_tokens"],
+                entry["before"] - entry["bare_before"],
+            )
         a["ids"][0] += 1
         with self.assertRaises(ValueError):
             source.validate(raw)

@@ -107,7 +107,7 @@ async def serve(model_path, ledger, capacity):
     if long_context:
         reviewed = context_inputs.load()
         ids = {k: v["ids"] for k, v in reviewed.items()}
-        inputs = {k: {"messages": v["messages"]} for k, v in reviewed.items()}
+        inputs = {k: context_inputs.body(v["messages"]) for k, v in reviewed.items()}
     else:
         ids = read_ids(raw, field)
         inputs = prompts(field)

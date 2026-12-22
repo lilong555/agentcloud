@@ -189,6 +189,54 @@ def project(messages):
     return chat
 
 
+def schemas(messages):
+    seen = {}
+    for m in messages:
+        for t in m.get("tool_calls", []):
+            f = t["function"]
+            obj = seen.setdefault(f["name"], {})
+            for name, v in json.loads(f["arguments"]).items():
+                obj.setdefault(name, set()).add(
+                    {
+                        str: "string",
+                        int: "integer",
+                        bool: "boolean",
+                        float: "number",
+                        list: "array",
+                        dict: "object",
+                        type(None): "null",
+                    }[type(v)]
+                )
+    return [
+        dict(
+            type="function",
+            function=dict(
+                name=name,
+                description=None,
+                parameters=dict(
+                    type="object",
+                    properties={
+                        k: {"type": next(iter(types))} if len(types) == 1 else {}
+                        for k, types in params.items()
+                    },
+                ),
+            ),
+        )
+        for name, params in seen.items()
+    ]
+
+
+def body(messages):
+    # Only names and argument types actually present in this prefix.
+    # The endpoint serializes the schema and parses SSE; it executes no tools.
+    tools = schemas(messages)
+    return (
+        dict(messages=messages, tools=tools, tool_choice="auto")
+        if tools
+        else dict(messages=messages)
+    )
+
+
 def validate(data):
     require(len(PANEL) == len({p["task"] for p in PANEL}) == 16, "panel size")
     require(
@@ -205,7 +253,9 @@ def validate(data):
                 0 < len(ids) <= WINDOW - 1024
                 and all(type(x) is int and 0 <= x < 248320 for x in ids)
                 and token_hash(ids) == key
-                and sha(compact(entry["messages"]).encode()) == r[phase + "_messages"],
+                and sha(compact(entry["messages"]).encode()) == r[phase + "_messages"]
+                and sha(compact(body(entry["messages"])).encode())
+                == r[phase + "_body"],
                 "unapproved history or tokens",
             )
             require(
@@ -246,7 +296,10 @@ def prepare():
         )
         for phase, messages in zip(PHASES, (chat[:-2], chat, chat[:1]), strict=True):
             ids = enc.render_tokens(
-                messages, reasoning_effort="off", add_generation_prompt=True
+                messages,
+                tools=schemas(messages),
+                reasoning_effort="off",
+                add_generation_prompt=True,
             )
             key = token_hash(ids)
 

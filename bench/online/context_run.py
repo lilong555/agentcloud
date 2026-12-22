@@ -263,12 +263,14 @@ def trial(stack, inputs, ledger, documents, pair, width, arm):
 
 def main():
     private = os.environ.pop("AGENTCLOUD_ONLINE_QWEN4")
-    documents = [record_body(x, data) for data in [load()] for x in PANEL]
+    data = load()
+    documents = [record_body(x, data) for x in PANEL]
+    del data
     if sys.argv[1:] == ["--preflight"]:
         with native.frontend(
             live.OUT / "context-check", CAPACITY, private, PROTOCOL
         ) as params:
-            warm(*params, "probe", [0])
+            warm(*params, "probe", [0, 7])
         return
     save(ROOT / "plan.json", dict(**plan(), commit=os.environ["GITHUB_SHA"]))
     results = []
