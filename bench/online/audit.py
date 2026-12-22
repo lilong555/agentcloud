@@ -188,9 +188,13 @@ def admission_timeline(task, state, arm):
     )
 
 
-def check_task(t, index, attempts, profile=None):
+def check_task(t, index, attempts, profile=None, *, native_counts=None):
     source, row, call, gap = (profile["panel"] if profile else PANEL)[index]
-    counts = workloads.COUNTS if profile else COUNTS
+    counts = (
+        native_counts
+        if native_counts is not None
+        else (workloads.COUNTS if profile else COUNTS)
+    )
     limit = profile["limit"] if profile else LIMIT
     if profile:
         require(t["memory_mib"] == profile["memory_mib"], "wrong working set")
@@ -247,9 +251,16 @@ def check_task(t, index, attempts, profile=None):
             <= request["stage_end"],
             "causality",
         )
+        # Native Rust admission occurs after Go dispatch. External budget
+        # admission, when configured instead, occurs before dispatch.
+        queue_window = (
+            request["first"] - request["sent"]
+            if native_counts is not None
+            else request["sent"] - request["arrived"]
+        )
         require(
             request["stage_end"] <= t["turns"][turn]["end"]
-            and 0 <= request["queue_s"] <= request["sent"] - request["arrived"] + 1e-5,
+            and 0 <= request["queue_s"] <= queue_window + 1e-5,
             "stage outside turn or invalid logical queue",
         )
         previous = request["stage_end"]
