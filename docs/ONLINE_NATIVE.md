@@ -107,6 +107,7 @@ python3 -m bench.online.native_worker inputs |
 ID=50973003353
 E="$PWD/docs/evidence/online-turn/native-$ID"
 (cd "$ARCHIVE" && sha256sum -c "$E/SHA256SUMS")
+mkdir -p artifacts
 unzip -qn "$ARCHIVE/online-turn-native.zip" -d "artifacts/native-$ID"
 gzip -dc "$ARCHIVE/qwen-$ID.jsonl.gz" > "artifacts/qwen-$ID.jsonl"
 python3 -m bench.online.native_audit "artifacts/native-$ID" \
