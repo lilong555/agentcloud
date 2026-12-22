@@ -1,0 +1,42 @@
+name: Build offline TraceLab replay
+on:
+  push:
+    branches: [experiment/online-turn]
+    paths:
+      - 'experiments/dynamo/field_replay/**'
+      - '.github/workflows/field-replay.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'lilong555/agentcloud'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore pinned classifier sources
+        run: python3 scripts/upstream.py --fetch dynamo
+      - name: Build static simulation executable
+        working-directory: experiments/dynamo/field_replay
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup toolchain install 1.96.1 --profile minimal --target aarch64-unknown-linux-musl
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          export CC_aarch64_unknown_linux_musl=musl-gcc
+          cargo +1.96.1 build -j 4 --locked --release --target aarch64-unknown-linux-musl
+          cd target/aarch64-unknown-linux-musl/release/
+          file field-replay
+          sha256sum field-replay > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: field-replay
+          path: |
+            experiments/dynamo/field_replay/target/aarch64-unknown-linux-musl/release/field-replay
+            experiments/dynamo/field_replay/target/aarch64-unknown-linux-musl/release/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
