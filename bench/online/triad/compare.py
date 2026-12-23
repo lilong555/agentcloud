@@ -236,24 +236,60 @@ def main_effect(strata):
             )
             for position in range(3)
         ]
+        report["runner_sensitivity"] = runner_sensitivity(blocks, a, b)
     return dict(contrasts=result, sensitivity=sensitivity(blocks))
+
+
+def runner_sensitivity(blocks, a, b):
+    """Leave out one complete Runner at a time and resample the remaining run units."""
+    by_run = {}
+    for t in blocks:
+        x = t[a]["summary"]
+        y = t[b]["summary"]
+        by_run.setdefault(x["run"], []).append(
+            log(x["users"]["p95"] / y["users"]["p95"])
+        )
+    ids = sorted(by_run)
+    require(len(ids) >= 2, "insufficient separate Runners")
+    rng = Random(24680)
+
+    def estimate(selected):
+        total = sum(sum(by_run[k]) for k in selected)
+        n = sum(len(by_run[k]) for k in selected)
+        return exp(total / n)
+
+    return dict(
+        omit={i: estimate([k for k in ids if k != i]) for i in ids},
+        interval=interval(
+            [estimate(rng.choices(ids, k=len(ids))) for _ in range(10000)]
+        ),
+    )
 
 
 def render(paths, folder, partial=False):
     groups = {}
     meta = {}
     seen = set()
+    engine = None
     for p in paths:
         data = json.loads(p.read_bytes())
         record = data["manifest"]
         case = record["case"]
         if case == "pilot":
             continue
+        observed = {
+            k: v
+            for k, v in data["runtime"].items()
+            if k not in ("collected", "health_log_sha256")
+        }
+        engine = engine or observed
+        require(engine == observed, "heterogeneous engine configuration")
         meta[record["run"]] = dict(
             case=case,
             sha=record["commit"],
             artifact=data["receipts"],
             service=data["metrics"],
+            runner={k: v for k, v in data["runner"].items() if k != "access"},
         )
         for item in data["results"]:
             label = item["summary"]["case"]
@@ -275,6 +311,7 @@ def render(paths, folder, partial=False):
         for r in (*RATES, "burst")
     }
     out = dict(
+        engine=engine,
         sources=meta,
         rates={r: paired_summary(v) for r, v in ordered.items() if v},
         arms={k: {a: c["summary"] for a, c in b.items()} for k, b in groups.items()},

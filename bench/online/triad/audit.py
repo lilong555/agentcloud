@@ -570,6 +570,26 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
 
 def check(folder):
     action = json.loads((folder / "action.json").read_bytes())
+    runtime = json.loads((folder / "runtime.json").read_bytes())
+    settings = runtime["config"]
+    require(
+        runtime["name"] == "Qwen4-35B-A3B"
+        and runtime["max_len"] == 131072
+        and runtime["chips"] == [["Ascend910", "OK"]] * 2
+        and runtime["mtp"] == ["mtp", "3"]
+        and (settings.get("scheduling_policy") or runtime.get("scheduler_default"))
+        == "fcfs"
+        and settings["tensor_parallel_size"] == settings["max_num_seqs"] == 2
+        and settings["dtype"] == "bfloat16"
+        and settings["max_num_batched_tokens"] == 4096
+        and settings["enable_prefix_caching"]
+        and settings["enable_chunked_prefill"]
+        and runtime["cache"]["enable_prefix_caching"] == "True"
+        and runtime["cache"]["block_size"] == "2048"
+        and int(runtime["cache"]["kv_cache_size_tokens"]) // 2048 * 2048
+        == plan.CAPACITY,
+        "model configuration changed",
+    )
     artifact = json.loads((folder / "artifact.json").read_bytes())[0]
     path = folder / "receipts.zip"
     require(artifact["digest"] == "sha256:" + file_hash(path), "archive digest")
@@ -610,6 +630,7 @@ def check(folder):
         ]
         return dict(
             manifest=manifest,
+            runtime=runtime,
             receipts=artifact["digest"],
             metrics=file_hash(folder / "service.jsonl.gz"),
             runner=json.loads(z.read("runner.json")),

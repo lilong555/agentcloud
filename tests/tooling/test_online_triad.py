@@ -11,12 +11,23 @@ from bench.online.triad import (
     events,
     history,
     plan,
+    population,
     prompt,
     run,
 )
 
 
 class TriadTests(unittest.TestCase):
+    def test_distinguish_critical_path_from_wall_union(self):
+        self.assertEqual(population.union([[-25, 10, 0], [-10, 31, 1]]), 56)
+        data = plan.load()
+        profiles = {k: population.profile(v) for k, v in data.items()}
+        self.assertEqual(profiles["validation"]["residual_alert"], [])
+        self.assertEqual(profiles["core"]["residual_alert"], [13])
+        self.assertEqual(profiles["core"]["source_rpc_union_ms"], 2803747)
+        self.assertEqual(profiles["core"]["observed_residual_ms"], 2778781)
+        self.assertEqual(profiles["validation"]["calls_per_turn"]["p90"], 5)
+
     def test_secondary_corpus(self):
         self.assertEqual(
             len({history.workspace(str(a), i) for a in range(12) for i in range(20)}),
