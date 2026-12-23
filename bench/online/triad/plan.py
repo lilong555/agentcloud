@@ -25,6 +25,9 @@ PILOT = [
     ("pilot", 9031, 3.0, "J", 4),
 ]
 EXPERIMENTS = {"pilot": PILOT}
+FREEZE = SOURCE.with_name("freeze.json")
+if FREEZE.exists():
+    EXPERIMENTS.update(json.loads(FREEZE.read_bytes())["cases"])
 
 
 def load():
@@ -65,7 +68,7 @@ def spec(case, n):
     )
 
 
-def prepare(spec, namespace):
+def prepare(spec, namespace, *, write=True):
     data = load()[spec["cohort"]][: spec["count"]]
     rows = {}
     sessions = []
@@ -97,7 +100,8 @@ def prepare(spec, namespace):
         items.append(add(session["sid"], len(calls), [prompt.BASE, prompt.FINAL], True))
         sessions.append(items)
     warm = add("warm", 0, WARM)
-    save(prompt.ROOT / "index.json", rows)
+    if write:
+        save(prompt.ROOT / "index.json", rows)
     return dict(
         namespace=namespace, warm=warm, sessions=sessions, first_blocks=sorted(blocks)
     )

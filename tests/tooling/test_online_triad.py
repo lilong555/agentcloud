@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from bench.online.triad import plan, prompt, run
+from bench.online.triad import audit, compare, design, plan, prompt, run
 
 
 class TriadTests(unittest.TestCase):
@@ -83,3 +83,123 @@ class TriadTests(unittest.TestCase):
         self.assertEqual(plan.offsets(24, 7301)[1], 0)
         self.assertAlmostEqual(plan.offsets(24, 7301)[2], 0.903384043)
         self.assertEqual(len(set(plan.offsets(24, 7302))), 24)
+
+    def test_user_resampling_keeps_whole_users_and_nearest_rank(self):
+        left = [(1.0, "a", 1)] * 20 + [(9.0, "b", 2)]
+        right = [(2.0, "a", 1)] * 20 + [(3.0, "b", 2)]
+        arms = {"a": [left], "b": [right]}
+        self.assertAlmostEqual(compare.user_effect(arms, "a", "b"), 0.5)
+        self.assertAlmostEqual(compare.user_effect(arms, "a", "b", {"b": 2}), 3.0)
+        self.assertAlmostEqual(compare.user_effect(arms, "a", "b", drop=2), 0.5)
+        self.assertAlmostEqual(
+            compare.user_effect(arms, "a", "b", {"a": 1, "b": 2}), 3.0
+        )
+        self.assertEqual(audit.quantile(list(range(1, 49)), 0.95), 46)
+        self.assertEqual(compare.heaviest("core"), 13)
+        self.assertEqual(compare.heaviest("validation"), 13)
+
+    def test_only_complete_matched_batches_eligible(self):
+        with self.assertRaises(RuntimeError):
+            compare.match({"B0": {}, "B1": {}})
+        sample = plan.spec("pilot", 0)
+        groups = {
+            a: dict(summary=dict(sample, arm=a, run=1), rows=[], first_blocks=[a])
+            for a in plan.ARMS
+        }
+        compare.match(groups)
+        groups["B1"]["first_blocks"] = ["B0"]
+        with self.assertRaises(RuntimeError):
+            compare.match(groups)
+        groups["B1"]["first_blocks"] = ["B1"]
+        groups["J"]["summary"]["capacity"] = 1
+        with self.assertRaises(RuntimeError):
+            compare.match(groups)
+
+    def test_discount_requires_a_fresh_acting_observation(self):
+        row = dict(
+            phase="Acting",
+            fresh=True,
+            sequence=3,
+            program_present=True,
+            state="PARKED",
+            baseline_tokens=10001,
+            logical_budget_tokens=1000,
+            execution_multiplier=0.1,
+        )
+        audit.validate_snapshot(row, "J")
+        for arm, mutations in [
+            ("B0", {}),
+            ("B1", {}),
+            ("J", dict(fresh=False)),
+            ("J", dict(phase="Reasoning")),
+            ("J", dict(execution_multiplier=0.2)),
+            ("J", dict(logical_budget_tokens=1001)),
+        ]:
+            with self.assertRaises(RuntimeError):
+                audit.validate_snapshot(dict(row, **mutations), arm)
+
+    def test_user_trigger_excludes_autonomous_calls(self):
+        def request(trigger, t, gate):
+            return dict(trigger=trigger, ttft=t, gate_ms=gate, turn_s=4)
+
+        rows = [
+            request("first", 1, 50),
+            request("auto", 20, 2000),
+            request("return", 4, 100),
+        ]
+        summary = audit.summarize(rows, 60)
+        self.assertEqual(summary["direct_ge100"], 1)
+        self.assertEqual(summary["admitted_ge100"], 2)
+        self.assertEqual(summary["users"]["p95"], 4)
+        self.assertEqual(summary["user_goodput_min"]["2"], 1)
+        self.assertIsNone(
+            audit.summarize([request("first", 0.1, None)], 4)["direct_ge100"]
+        )
+
+    def test_shared_service_contamination_is_detected(self):
+        def sample(t, n):
+            return dict(
+                at=t,
+                request_success_total_length=n,
+                request_success_total_stop=0,
+                request_queue_time_seconds_count=n,
+                prompt_tokens_total=100 * n,
+                generation_tokens_total=5 * n,
+                num_requests_running=0,
+                num_requests_waiting=0,
+            )
+
+        batch = dict(first=1, last=2, models=1, length_stops=1, prompt=100, output=5)
+        stream = [sample(0.75, 0), sample(1.5, 0), sample(2.25, 1)]
+        audit.measure_service(stream, batch)
+        with self.assertRaises(RuntimeError):
+            audit.measure_service(stream[:-1] + [sample(2.25, 2)], batch)
+
+    def test_preserve_censored_execution_and_long_tail_flags(self):
+        core = plan.load()["core"]
+        self.assertEqual(sum(x["process_end_unknown"] for x in core), 22)
+        self.assertEqual(
+            sum(a < 0 for s in core for row in s["calls"] for a, b, e in row[3]), 62
+        )
+        self.assertEqual(sum((r[2] or 0) > 600000 for x in core for r in x["calls"]), 7)
+
+    def test_static_orders_and_calibration_isolation(self):
+        cases = design.build(30)
+        seeds = set()
+        for name, dt in (("half", 60), ("ref", 30), ("medium", 37.5), ("burst", 3)):
+            orders = []
+            for i in range(1, 4):
+                rows = cases[f"{name}-{i}"]
+                self.assertEqual({x[2] for x in rows}, {dt})
+                self.assertEqual(len({(x[0], x[1], x[4]) for x in rows}), 1)
+                seeds.add(rows[0][1])
+                orders.append([x[3] for x in rows])
+            for seq in orders + list(zip(*orders, strict=True)):
+                self.assertCountEqual(seq, plan.ARMS)
+        self.assertEqual(len(seeds), 12)
+        if plan.FREEZE.exists():
+            import json
+
+            data = json.loads(plan.FREEZE.read_bytes())
+            self.assertEqual(data["reference_step"], round(data["elapsed"] / 16))
+            self.assertEqual(data["cases"], design.build(data["reference_step"]))
