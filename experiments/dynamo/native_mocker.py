@@ -103,7 +103,11 @@ class Stack:
         instance=f'{os.getpid()}-{uuid.uuid4().hex[:12]}'
         env=os.environ.copy();env.update(PYTHONPATH=str(UPSTREAM/'components/src'),DYN_FILE_KV=str(self.runtime_dir/f'discovery-{instance}'),DYN_NAMESPACE=f'agentcloud-{instance}',DYN_LOG='info',DYN_COMPUTE_THREADS='2',DYN_SYSTEM_THREADS='2',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',PYTHONFAULTHANDLER='1',RUST_BACKTRACE='1')
         common=['--discovery-backend','file','--request-plane','tcp','--event-plane','zmq']
-        frontend=[str(PYTHON),'-m','dynamo.frontend','--http-host','127.0.0.1','--http-port',str(self.args.port),'--router-mode','kv','--router-policy-config',str(self.runtime_dir/'thunderagent.yaml'),'--kv-cache-block-size',str(getattr(self.args,'kv_cache_block_size',16)),*common]
+        plain=getattr(self.args,'request_only',False)
+        policy=[] if plain else ['--router-policy-config',str(self.runtime_dir/'thunderagent.yaml')]
+        if getattr(self.args,'soft_affinity',False):
+            policy.extend(['--router-session-affinity-mode','soft','--router-session-affinity-ttl-secs','1800'])
+        frontend=[str(PYTHON),'-m','dynamo.frontend','--http-host','127.0.0.1','--http-port',str(self.args.port),'--router-mode','kv',*policy,'--kv-cache-block-size',str(getattr(self.args,'kv_cache_block_size',16)),*common]
         mocker=[str(PYTHON),'-m','dynamo.mocker','--model-path',str(model),'--model-name','agentcloud-tiny','--block-size','16','--num-gpu-blocks-override',str(getattr(self.args,'num_gpu_blocks',64)),'--max-model-len',str(getattr(self.args,'max_model_len',8192)),'--kv-bytes-per-token','512','--num-workers',str(getattr(self.args,'num_workers',1)),'--speedup-ratio',str(getattr(self.args,'speedup_ratio',1)),*common]
         self.logdir.mkdir(parents=True,exist_ok=True)
         worker = worker_factory(model, env) if worker_factory else ('mocker', mocker, env)
@@ -114,7 +118,7 @@ class Stack:
                     '-ex','thread apply all bt','--args',*command]
             out=(self.logdir/(name+'.log')).open('w');self.files.append(out)
             current=process_env.copy()
-            if name=='frontend':current['DYN_EXECUTION_CONTROL_CONFIG']=str(self.runtime_dir/'control.json')
+            if name=='frontend' and not plain:current['DYN_EXECUTION_CONTROL_CONFIG']=str(self.runtime_dir/'control.json')
             else:current.pop('DYN_EXECUTION_CONTROL_CONFIG',None)
             p=subprocess.Popen(command,cwd=UPSTREAM,env=current,stdout=out,stderr=subprocess.STDOUT,start_new_session=True);self.processes.append(p);self.commands.append({'name':name,'command':command,'pid':p.pid})
         deadline=time.monotonic()+120
@@ -124,6 +128,8 @@ class Stack:
                 if p.poll() is not None:raise RuntimeError(f"native {command['name']} process {p.pid} exited with {p.returncode}; logs: {self.logdir}")
             try:
                 status,models=request(self.front,'/v1/models')
+                if plain and status==200 and models.get('data'):return
+                if plain:time.sleep(.25);continue
                 cap_status,cap=request(self.control,'/v1/execution/capabilities',token=self.token)
                 if status==200 and models.get('data') and cap_status==200 and cap.get('classifier_count',0)>0:return
             except (OSError,ValueError) as e:last=e

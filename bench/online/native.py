@@ -29,9 +29,22 @@ from runtime.client import CloudError
 
 
 @contextmanager
-def frontend(folder, capacity, private, original_ids):
-    long_context = original_ids in (context_inputs.PROTOCOL, flow_inputs.PROTOCOL)
-    if original_ids == flow_inputs.PROTOCOL:
+def frontend(folder, capacity, private, original_ids, *, arm=None, short_timeout=False):
+    from bench.online.triad import prompt
+
+    triad = original_ids == prompt.PROTOCOL
+    require(
+        (arm in {"B0", "B1", "J"} if triad else arm is None and not short_timeout),
+        "unrecognized frontend policy",
+    )
+    plain = arm == "B0"
+    long_context = triad or original_ids in (
+        context_inputs.PROTOCOL,
+        flow_inputs.PROTOCOL,
+    )
+    if triad:
+        inputs = prompt.Inventory()
+    elif original_ids == flow_inputs.PROTOCOL:
         inputs = flow_inputs.Inventory()
     elif long_context:
         inputs = {k: v["ids"] for k, v in context_inputs.load().items()}
@@ -47,6 +60,8 @@ def frontend(folder, capacity, private, original_ids):
                 port=18080,
                 control_port=18081,
                 runtime_dir=path,
+                request_only=plain,
+                soft_affinity=triad,
                 max_model_len=context_inputs.WINDOW if long_context else 8192,
                 kv_cache_block_size=context_inputs.BLOCK if long_context else 16,
             ),
@@ -59,11 +74,29 @@ def frontend(folder, capacity, private, original_ids):
             cfg = json.loads((model / "config.json").read_text())
             save(model / "config.json", dict(cfg, vocab_size=VOCAB))
             policy = path / "thunderagent.yaml"
-            policy.write_text(
-                policy.read_text().replace(
-                    "acting_decay_tau_seconds: 100.0", "acting_decay_tau_seconds: 1.0"
+            if plain:
+                policy.unlink()
+            elif triad:
+                params = (
+                    (
+                        "  parameters:\n    resume_timeout_seconds: 10.0\n"
+                        "    scheduler_interval_seconds: 0.05\n"
+                    )
+                    if short_timeout
+                    else ""
                 )
-            )
+                policy.write_text(
+                    "request_classifier:\n  type: thunderagent\n"
+                    + params
+                    + "worker_selection:\n  aggregated: thunderagent\n"
+                )
+            else:
+                policy.write_text(
+                    policy.read_text().replace(
+                        "acting_decay_tau_seconds: 100.0",
+                        "acting_decay_tau_seconds: 1.0",
+                    )
+                )
             env = dict(
                 env,
                 PYTHONPATH=str(ROOT) + os.pathsep + env["PYTHONPATH"],
@@ -89,6 +122,36 @@ def frontend(folder, capacity, private, original_ids):
             os.environ["AGENTCLOUD_DYNAMO_TOKEN"] = secrets.token_hex(32)
             stack.start(worker)
             os.environ.pop("AGENTCLOUD_DYNAMO_TOKEN")
+            if triad:
+                cmd = stack.commands[0]["command"]
+                require(("--router-policy-config" in cmd) != plain, "wrong classifier")
+                save(
+                    folder / "route.json",
+                    dict(
+                        arm=arm,
+                        kv_mode=cmd[cmd.index("--router-mode") + 1],
+                        policy=(path / "thunderagent.yaml").read_text()
+                        if not plain
+                        else None,
+                        affinity=cmd[cmd.index("--router-session-affinity-mode") + 1],
+                        ttl=int(
+                            cmd[cmd.index("--router-session-affinity-ttl-secs") + 1]
+                        ),
+                        capacity=capacity,
+                    ),
+                )
+            if plain:
+                import socket
+
+                with socket.socket() as sock:
+                    require(
+                        sock.connect_ex(("127.0.0.1", 18081)) != 0, "control port open"
+                    )
+                print(
+                    "Dynamo default KV router ready without program control", flush=True
+                )
+                yield stack, inputs, ledger
+                return
             status, caps = stack.control_call("capabilities")
             require(
                 status == 200

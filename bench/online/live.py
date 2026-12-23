@@ -49,7 +49,8 @@ def stop(p):
 
 
 class Workers:
-    def __init__(self, folder):
+    def __init__(self, folder, actor_bytes=ACTOR_BYTES):
+        self.actor_bytes = actor_bytes
         self.file = folder / "workers.jsonl"
         self.ready = threading.Event()
         self.slots = 0
@@ -76,7 +77,10 @@ class Workers:
                 ):
                     cap = placement_capacity(
                         row,
-                        dict(actor_memory_bytes=ACTOR_BYTES, actor_cpu_millicores=200),
+                        dict(
+                            actor_memory_bytes=self.actor_bytes,
+                            actor_cpu_millicores=200,
+                        ),
                     )
                     workers[row["worker_name"]] = cap
                     record = dict(
@@ -187,21 +191,32 @@ def coordinator(
     queued_inference=False,
     native=None,
     model_timeout=100,
+    request_only_url=None,
+    actor_bytes=ACTOR_BYTES,
+    slots=2,
 ):
     folder.mkdir(parents=True, exist_ok=True)
-    base, key = (native.front, "") if native else credentials()
+    require(not (native and request_only_url), "ambiguous model path")
+    base, key = (
+        (request_only_url, "")
+        if request_only_url
+        else (native.front, "")
+        if native
+        else credentials()
+    )
     admin = os.environ["AGENTCLOUD_TEST_PG_ADMIN"]
     db = "online_" + secrets.token_hex(6)
     token = secrets.token_hex(24)
     client = Client("http://127.0.0.1:18103", token, timeout=100)
-    workers = Workers(folder)
+    workers = Workers(folder, actor_bytes)
     with (
         tempfile.TemporaryDirectory() as temp,
         (Path(temp) / "server.log").open("w") as log,
     ):
         env = dict(
             os.environ,
-            AGENTCLOUD_TOKENS=token + ("=tenant-a" if native else "=online"),
+            AGENTCLOUD_TOKENS=token
+            + ("=tenant-a" if native or request_only_url else "=online"),
             AGENTCLOUD_DATABASE_URL=connection(admin, db),
             AGENTCLOUD_RUNTIME_TOKEN=(CLIENT / "runtime-token").read_text().strip(),
             AGENTCLOUD_MODEL_URL=base,
@@ -262,6 +277,11 @@ def coordinator(
                         "unexpected controller",
                     )
                     online = True
+                    if request_only_url:
+                        require(
+                            not caps["execution_feedback"],
+                            "unexpected execution bridge",
+                        )
                     if native:
                         require(
                             caps["execution_feedback"]
@@ -287,8 +307,8 @@ def coordinator(
             )
             reader.start()
             require(
-                workers.ready.wait(120) and workers.slots == 2,
-                "expected two idle native slots",
+                workers.ready.wait(120) and workers.slots == slots,
+                f"expected {slots} idle native slots, observed {workers.slots}",
             )
             yield client
         finally:
@@ -316,7 +336,7 @@ def wait_state(c, sid, allowed, timeout=120):
     raise TimeoutError("waiting for " + str(allowed))
 
 
-def create(c, sid, *, queued_inference=False, group=""):
+def create(c, sid, *, queued_inference=False, group="", require_identity=False):
     accepted = c.call(
         "POST",
         "/v1/sessions",
@@ -334,7 +354,7 @@ def create(c, sid, *, queued_inference=False, group=""):
             accepted["gate"] == "CLOSED" and accepted["mode"] == "external",
             "unsafe initial wait",
         )
-        if not group or accepted.get("actor_uid"):
+        if (not group and not require_identity) or accepted.get("actor_uid"):
             return accepted
     return wait_state(c, sid, {"RUNNING"})
 

@@ -9,9 +9,11 @@ import lzma
 import os
 from pathlib import Path
 import sys
+import time
 
 from bench.online.qwen import MODEL, credentials
 from bench.online import context_inputs, flow_inputs
+from bench.online.triad import prompt as shape
 from bench.online.workloads import COUNTS, FIXED, TOOLS, digest, messages, sequence
 
 PANEL = (("he-0", 0), ("he-0", 1), ("he-1", 0), ("he-2", 0))
@@ -120,10 +122,13 @@ async def serve(model_path, ledger, capacity):
     base, key = credentials()
     raw = os.environ.pop("AGENTCLOUD_ONLINE_IDS")
     flow = raw == flow_inputs.PROTOCOL
-    long_context = raw == context_inputs.PROTOCOL or flow
+    triad = raw == shape.PROTOCOL
+    long_context = raw == context_inputs.PROTOCOL or flow or triad
     field = capacity in (FULL_CAPACITY, QUOTA) or long_context
     limit = FIELD_LIMIT if field else LIMIT
-    if flow:
+    if triad:
+        inventory = shape.Inventory()
+    elif flow:
         inventory = flow_inputs.Inventory()
     elif long_context:
         reviewed = context_inputs.load()
@@ -132,14 +137,19 @@ async def serve(model_path, ledger, capacity):
     else:
         ids = read_ids(raw, field)
         inputs = prompts(field)
-    if not flow:
+    if not flow and not triad:
         registry = {tuple(v): k for k, v in ids.items()}
 
     async def generate(request, context):
+        accepted = time.time()
         # This worker recognizes exact token sequences only. Never forward
         # caller headers, model options, leases, or arbitrary text to the NPU.
         requested = request["stop_conditions"]["max_tokens"]
-        if flow:
+        if triad:
+            prompt, chat, requested = inventory.resolve(
+                list(request["token_ids"]), requested
+            )
+        elif flow:
             prompt, chat = inventory.resolve(list(request["token_ids"]), requested)
         else:
             prompt = registry.get(tuple(request["token_ids"]))
@@ -159,6 +169,11 @@ async def serve(model_path, ledger, capacity):
             return_tokens_as_token_ids=True,
         )
         count = 0
+        if triad:
+            payload.update(min_tokens=requested, ignore_eos=True)
+        started = time.time()
+        first = None
+        pending_ids, pending_text = [], ""
         text = ""
         first_kind = None
         finish = usage = None
@@ -172,7 +187,7 @@ async def serve(model_path, ledger, capacity):
                 headers={"Authorization": "Bearer " + key},
             )
 
-        async with open_stream(post, flow=flow) as (stream, rejections):
+        async with open_stream(post, flow=flow or triad) as (stream, rejections):
             async for line in stream.content:
                 if not line.startswith(b"data:"):
                     continue
@@ -189,11 +204,23 @@ async def serve(model_path, ledger, capacity):
                     kind, delta = fragment(choice["delta"])
                     if delta and first_kind is None:
                         first_kind = kind
+                        first = time.time()
                     count += len(tokens)
                     text += delta
                     finish = choice.get("finish_reason") or finish
                     if tokens or delta:
-                        yield {"token_ids": tokens, "text": delta}
+                        if triad and first is not None and text != delta:
+                            # Bound legacy Go SSE framing overhead while forwarding the
+                            # first visible chunk immediately and preserving all IDs.
+                            pending_ids.extend(tokens)
+                            pending_text += delta
+                            if len(pending_ids) >= 8:
+                                yield {"token_ids": pending_ids, "text": pending_text}
+                                pending_ids, pending_text = [], ""
+                        else:
+                            yield {"token_ids": tokens, "text": delta}
+        if pending_ids or pending_text:
+            yield {"token_ids": pending_ids, "text": pending_text}
         if not (
             done
             and (finish in {"stop", "length"} or (field and finish == "tool_calls"))
@@ -202,6 +229,7 @@ async def serve(model_path, ledger, capacity):
             and usage["prompt_tokens"] == expected
             and usage["completion_tokens"] == count
             and 0 < count <= requested
+            and (not triad or count == requested)
         ):
             raise ValueError(
                 f"upstream stream mismatch done={done} finish={finish} count={count} "
@@ -219,13 +247,23 @@ async def serve(model_path, ledger, capacity):
                         raw_finish=finish,
                         first_kind=first_kind,
                         **(
+                            dict(
+                                accepted=accepted,
+                                started=started,
+                                first=first,
+                                finished=time.time(),
+                            )
+                            if triad
+                            else {}
+                        ),
+                        **(
                             {
                                 "pre_stream_rejections": rejections,
                                 "cached": (
                                     usage.get("prompt_tokens_details") or {}
                                 ).get("cached_tokens"),
                             }
-                            if flow
+                            if flow or triad
                             else {}
                         ),
                     )

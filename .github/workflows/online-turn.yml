@@ -18,9 +18,9 @@ jobs:
   replay:
     if: >-
       github.repository == 'lilong555/agentcloud' && github.ref == 'refs/heads/experiment/online-turn' &&
-      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[online-'))
+      (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[online-') || startsWith(github.event.head_commit.message, '[triad '))
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: ${{ startsWith(github.event.head_commit.message, '[triad ') && 250 || 115 }}
     services:
       postgres:
         image: postgres:18-alpine
@@ -37,7 +37,7 @@ jobs:
       GOMAXPROCS: '2'
       GOFLAGS: '-p=2'
       LIFECYCLE_KV_WHEEL_RUN_ID: '50967199893'
-      STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[online-flow]') && 'flow') || (contains(github.event.head_commit.message, '[online-context]') && 'context') || (contains(github.event.head_commit.message, '[online-field]') && 'field') || (contains(github.event.head_commit.message, '[online-native]') && 'native') || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
+      STAGE: ${{ inputs.stage || (startsWith(github.event.head_commit.message, '[triad ') && 'triad') || (contains(github.event.head_commit.message, '[online-flow]') && 'flow') || (contains(github.event.head_commit.message, '[online-context]') && 'context') || (contains(github.event.head_commit.message, '[online-field]') && 'field') || (contains(github.event.head_commit.message, '[online-native]') && 'native') || (contains(github.event.head_commit.message, '[online-varied]') && 'varied') || (contains(github.event.head_commit.message, '[online-coordination]') && 'coordination') || (contains(github.event.head_commit.message, '[online-paired]') && 'paired') || (contains(github.event.head_commit.message, '[online-smoke]') && 'smoke') || 'probe' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,12 +46,12 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify Runner to Qwen4 with authenticated SSE
-        if: env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context' && env.STAGE != 'flow'
+        if: env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context' && env.STAGE != 'flow' && env.STAGE != 'triad'
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
         run: python3 -m bench.online.qwen
       - uses: astral-sh/setup-uv@v7
-        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
+        if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow' || env.STAGE == 'triad'
       - name: Validate inputs and install the locked DeerFlow adapter
         if: env.STAGE == 'paired' || env.STAGE == 'coordination' || env.STAGE == 'varied' || env.STAGE == 'field'
         run: |
@@ -73,7 +73,7 @@ jobs:
           uv run --no-project --python 3.12 --with tiktoken==0.14.0 python -m bench.online.flow_inputs
           python3 -m unittest discover -s tests/tooling -p test_online_flow.py -v
       - name: Authenticate pinned native wheel run
-        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
+        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow' || env.STAGE == 'triad'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -83,14 +83,14 @@ jobs:
             .head_branch=="experiment/online-turn" and .head_sha=="5646482f600242384ee4c47ae23230c9ba0e98c5"'
           python3 scripts/upstream.py --fetch dynamo
       - uses: actions/download-artifact@v4
-        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
+        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow' || env.STAGE == 'triad'
         with:
           name: kv-event-wheel
           path: artifacts/kv-event-wheel
           run-id: ${{ env.LIFECYCLE_KV_WHEEL_RUN_ID }}
           github-token: ${{ github.token }}
       - name: Verify native classifier source and installed extension
-        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow'
+        if: env.STAGE == 'native' || env.STAGE == 'field' || env.STAGE == 'context' || env.STAGE == 'flow' || env.STAGE == 'triad'
         run: |
           python3 -m experiments.dynamo.lifecycle_kv_mocker verify-wheel --output-dir artifacts/online/wheel
           uv venv --python 3.12 .venv-dynamo
@@ -125,15 +125,30 @@ jobs:
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_CONTEXT_QWEN4 }}
         run: python3 -u -m bench.online.flow_run --preflight
-      - name: Prepare x86 gVisor MEMORY and two placement slots
+      - name: Verify the trace, cache isolation and policies
+        if: env.STAGE == 'triad'
+        run: python3 -m unittest discover -s tests/tooling -p test_online_triad.py -v
+      - name: Prepare x86 gVisor MEMORY and verify placement slots
         if: env.STAGE != 'probe'
         run: |
           test "$(uname -m)" = x86_64
           test "$(getconf PAGESIZE)" = 4096
           bash scripts/ci_live_prepare.sh
-          python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 896
+          if [[ "$STAGE" == triad ]]; then
+            python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 512
+            python3 -m bench.online.triad.access
+          else
+            python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 896
+          fi
+      - name: Replay isolated TraceLab windows on the shared Qwen4 engine
+        if: env.STAGE == 'triad'
+        timeout-minutes: 215
+        env:
+          AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_CONTEXT_QWEN4 }}
+          TRIAD_TITLE: ${{ github.event.head_commit.message }}
+        run: python3 -u -m bench.online.triad.run
       - name: Verify turn-only release and Qwen inference against a sleeping Actor
-        if: env.STAGE != 'probe' && env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context' && env.STAGE != 'flow'
+        if: env.STAGE != 'probe' && env.STAGE != 'native' && env.STAGE != 'field' && env.STAGE != 'context' && env.STAGE != 'flow' && env.STAGE != 'triad'
         timeout-minutes: 7
         env:
           AGENTCLOUD_ONLINE_QWEN4: ${{ secrets.AGENTCLOUD_ONLINE_QWEN4 }}
