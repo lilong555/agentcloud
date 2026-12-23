@@ -138,12 +138,14 @@ jobs:
           python3 -m unittest discover -s tests/tooling -p test_online_flow.py -v
       - name: Prepare x86 gVisor MEMORY and verify placement slots
         if: env.STAGE != 'probe'
+        env:
+          TRIAD_ACTOR_MIB: ${{ startsWith(github.event.head_commit.message, '[triad two-') && '896' || '512' }}
         run: |
           test "$(uname -m)" = x86_64
           test "$(getconf PAGESIZE)" = 4096
           bash scripts/ci_live_prepare.sh
           if [[ "$STAGE" == triad ]]; then
-            python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 512
+            python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib "$TRIAD_ACTOR_MIB"
             python3 -m bench.online.triad.access
           else
             python3 deploy/substrate/configure-matrix.py --workers 2 --worker-memory-mib 1536 --actor-memory-mib 896

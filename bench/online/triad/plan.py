@@ -35,11 +35,20 @@ if FREEZE.exists():
         for k in ("ref", "half", "medium")
         for _ in range(3)
     ]
+    # Mechanism checks only. Match the original arrival seeds exactly and
+    # reverse the route order in every repeat, including the unchanged B0.
+    for number in (1, 2, 3):
+        for profile in ("reverse", "fast", "two"):
+            EXPERIMENTS[f"{profile}-{number}"] = list(
+                reversed(EXPERIMENTS[f"burst-{number}"])
+            )
 
 # Secondary content transfer only. Keep the natural decode budget separate.
 for k, order in enumerate((("B0", "B1", "J"), ("B1", "J", "B0"), ("J", "B0", "B1"))):
     EXPERIMENTS[f"swe-{k + 1}"] = [("swe", 8411 + k, 3.0, a, 20) for a in order]
 EXPERIMENTS["swe-ref"] = [("swe", 8414, 21.0, a, 20) for a in ("J", "B1", "B0")]
+for k, order in enumerate((("B1", "B0", "J"), ("B0", "J", "B1"))):
+    EXPERIMENTS[f"swe-ref{k + 2}"] = [("swe", 8415 + k, 21.0, a, 20) for a in order]
 
 
 def load():
@@ -63,6 +72,7 @@ def offsets(n, seed):
 
 def spec(case, n):
     cohort, seed, step, arm, count = EXPERIMENTS[case][n]
+    two = case.startswith("two-")
     return dict(
         case=case,
         slot=n,
@@ -72,10 +82,10 @@ def spec(case, n):
         arm=arm,
         count=count,
         offsets=[v * step for v in offsets(count, seed)],
-        slots=SLOTS,
-        actor_mib=MIB,
+        slots=2 if two else SLOTS,
+        actor_mib=896 if two else MIB,
         capacity=CAPACITY,
-        short_timeout=False,
+        short_timeout=case.startswith(("fast-", "two-")),
         folder=f"{case}-{n}-{arm}",
     )
 
@@ -91,7 +101,10 @@ def schedule(label):
             and EXPERIMENTS[cases[0]][0][0] in ("validation", "swe"),
             "only verified two-turn blocks may share a runner",
         )
-    return [spec(case, n) for case in cases for n in range(len(EXPERIMENTS[case]))]
+    rows = [spec(case, n) for case in cases for n in range(len(EXPERIMENTS[case]))]
+    require(len({x["actor_mib"] for x in rows}) == 1, "mixed worker profiles")
+    require(len(rows) <= 9, "too many stages on one Runner")
+    return rows
 
 
 def prepare(spec, namespace, *, write=True):

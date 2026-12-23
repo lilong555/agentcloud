@@ -266,6 +266,33 @@ def runner_sensitivity(blocks, a, b):
     )
 
 
+def pressure_checks(groups):
+    """Keep repeats separate from both the reference batch and the primary effect."""
+    result = {}
+    for name in ("reverse", "fast", "two"):
+        labels = [f"{name}-{i}" for i in (1, 2, 3)]
+        if not all(x in groups for x in labels):
+            continue
+        for i, label in enumerate(labels, 1):
+            baseline = groups[f"burst-{i}"]
+            for a in ARMS:
+                x, y = baseline[a], groups[label][a]
+                require(
+                    inputs(x) == inputs(y)
+                    and x["summary"]["offsets"] == y["summary"]["offsets"]
+                    and x["summary"]["slot"] + y["summary"]["slot"] == 2,
+                    "unmatched pressure replication",
+                )
+            if name == "fast" and f"reverse-{i}" in groups:
+                require(
+                    groups[f"reverse-{i}"]["B0"]["summary"]["run"]
+                    == groups[label]["B0"]["summary"]["run"],
+                    "timing comparison spans Runners",
+                )
+        result[name] = paired_summary([groups[k] for k in labels])
+    return result
+
+
 def render(paths, folder, partial=False):
     groups = {}
     meta = {}
@@ -323,6 +350,9 @@ def render(paths, folder, partial=False):
     if "long" in groups:
         out["long"] = paired_summary([groups["long"]])
         out["long_sensitivity"] = sensitivity([groups["long"]])
+    checks = pressure_checks(groups)
+    if checks:
+        out["pressure_checks"] = checks
     natural = {k: v for k, v in groups.items() if k.startswith("swe-")}
     if natural:
         out["natural"] = {}
@@ -346,6 +376,9 @@ def render(paths, folder, partial=False):
             out["natural_burst"] = paired_summary(
                 [natural[f"swe-{i}"] for i in (1, 2, 3)]
             )
+        keys = ("swe-ref", "swe-ref2", "swe-ref3")
+        if all(k in natural for k in keys):
+            out["natural_reference"] = paired_summary([natural[k] for k in keys])
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "direct.csv").open("w", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")

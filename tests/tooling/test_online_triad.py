@@ -18,6 +18,39 @@ from bench.online.triad import (
 
 
 class TriadTests(unittest.TestCase):
+    def test_sensitivity_controls_keep_the_original_causal_work(self):
+        for i in (1, 2, 3):
+            original = plan.schedule(f"burst-{i}")
+            for name, slots, memory, short in (
+                ("reverse", 4, 512, False),
+                ("fast", 4, 512, True),
+                ("two", 2, 896, True),
+            ):
+                repeat = plan.schedule(f"{name}-{i}")
+                for x, y in zip(reversed(original), repeat, strict=True):
+                    for key in (
+                        "cohort",
+                        "arm",
+                        "seed",
+                        "capacity",
+                        "offsets",
+                        "mean_step",
+                        "count",
+                    ):
+                        self.assertEqual(x[key], y[key])
+                    self.assertEqual(
+                        (slots, memory, short),
+                        (y["slots"], y["actor_mib"], y["short_timeout"]),
+                    )
+        for label in ("two-1+fast-1", "reverse-1+two-1", "aa+burst-1"):
+            with self.assertRaises(RuntimeError):
+                plan.schedule(label)
+        swe = [plan.schedule(k) for k in ("swe-ref", "swe-ref2", "swe-ref3")]
+        for column in zip(*swe, strict=True):
+            self.assertCountEqual([x["arm"] for x in column], plan.ARMS)
+            self.assertEqual({x["mean_step"] for x in column}, {21.0})
+            self.assertEqual({x["seed"] for x in column}, {8414, 8415, 8416})
+
     def test_pending_is_attributed_to_own_final_only(self):
         tasks = [
             dict(session="a", completed=100, requests=[dict(sent=101, done=104)]),
