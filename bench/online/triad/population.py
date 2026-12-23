@@ -1,6 +1,7 @@
 """Audit source sizes, tool overlap and the work actually replayed for each split."""
 
 import argparse
+import json
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
@@ -117,20 +118,58 @@ def verify_tokenizer(data, path):
     return expected
 
 
-def summarize(path):
+def selection(folder):
+    """Public denominators without per-person or per-step source data."""
+
+    def read(name):
+        return json.loads((folder / (name + ".json")).read_bytes())
+
+    summary = {}
+    for name in ("train", "val"):
+        raw = read(name)
+        require(
+            raw["source"] == scan.SOURCE
+            and raw["sessions"]
+            == len(raw["features"]) + sum(raw["exclusions"].values()),
+            "split exclusions",
+        )
+        summary[name] = dict(
+            total=raw["sessions"],
+            exclusions=raw["exclusions"],
+            eligible=len(raw["features"]),
+        )
+    for name, meta in dict(core=read("core"), **read("windows")).items():
+        require(
+            [r["session"] for r in meta["records"]]
+            == [x["sid"] for x in plan.load()[name]],
+            "selected sessions changed",
+        )
+        summary[name] = {
+            k: v
+            for k, v in meta.items()
+            if k not in ("records", "controlled_arrivals", "profile")
+        }
+    return summary
+
+
+def summarize(path, folder=None):
     data = plan.load()
-    return dict(
+    result = dict(
         source=scan.SOURCE,
         workload=plan.DIGEST,
         tokenizer_sha256=TOKEN_CHECKS,
         tokenizer_checks=verify_tokenizer(data, path),
         cohorts={k: profile(v) for k, v in data.items()},
     )
+    if folder:
+        result["selection"] = selection(folder)
+    return result
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("receipts", type=Path)
+    p.add_argument("--selection", type=Path)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    save(args.out, summarize(args.receipts))
+    save(args.out, summarize(args.receipts, args.selection))

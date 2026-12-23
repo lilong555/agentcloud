@@ -22,3 +22,6 @@ done
 python3 -m bench.online.triad.pack "$tmp" >"$tmp/workload.json"
 cmp "$tmp/workload.json" bench/online/triad/workload.json
 sha256sum "$tmp/workload.json"
+if [[ $# == 3 ]]; then
+    python3 -m bench.online.triad.population "$2" --selection "$tmp" --out "$3"
+fi

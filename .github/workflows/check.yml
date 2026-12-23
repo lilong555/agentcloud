@@ -22,9 +22,15 @@ jobs:
         env:
           TRIAD_TITLE: '[triad swe-1] check'
         run: |
+          uv run --no-project --python 3.12 --with tiktoken==0.14.0 python -m bench.online.context_inputs
           uv run --no-project --python 3.12 --with tiktoken==0.14.0 python -m bench.online.triad.history
-          python3 -m unittest discover -s tests/tooling -p "test_online_flow.py" -v
-          python3 -m unittest discover -s tests/tooling -p "test_online_triad.py" -v
+          python3 - <<'PY'
+          import unittest
+          tests = unittest.defaultTestLoader.discover("tests/tooling",pattern="test_online*.py")
+          result = unittest.TextTestRunner(verbosity=2).run(tests)
+          if not (result.wasSuccessful() and result.testsRun and not result.skipped):
+              raise SystemExit("Incomplete online test coverage")
+          PY
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 20
