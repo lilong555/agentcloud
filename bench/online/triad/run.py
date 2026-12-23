@@ -10,7 +10,7 @@ from bench.online import live, native, field, context_run, audit
 from bench.online.live import require, save
 from bench.online.native_worker import text_hash
 from bench.online.qwen import MODEL
-from bench.online.triad import plan, prompt
+from bench.online.triad import events, plan, prompt
 from runtime.client import Client, CloudError
 
 ROOT = live.OUT / "triad"
@@ -327,7 +327,10 @@ def trial(spec, private, namespace):
         ) as c:
             first = time.time() + 2
             save(folder / "start.json", dict(first=first))
-            with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            with (
+                events.capture(folder, c),
+                ThreadPoolExecutor(max_workers=len(cases)) as pool,
+            ):
                 jobs = [
                     pool.submit(
                         play,
@@ -406,8 +409,8 @@ def trial(spec, private, namespace):
 def main():
     private = os.environ.pop("AGENTCLOUD_ONLINE_QWEN4")
     title = os.environ["TRIAD_TITLE"].splitlines()[0]
-    case = re.fullmatch(r"\[triad ([a-z0-9-]+)\] .*", title)[1]
-    specs = [plan.spec(case, i) for i in range(len(plan.EXPERIMENTS[case]))]
+    case = re.fullmatch(r"\[triad ([a-z0-9+-]+)\] .*", title)[1]
+    specs = plan.schedule(case)
     save(
         ROOT / "manifest.json",
         dict(

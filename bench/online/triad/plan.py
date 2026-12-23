@@ -68,6 +68,19 @@ def spec(case, n):
     )
 
 
+def schedule(label):
+    cases = label.split("+")
+    require(
+        1 <= len(cases) <= 2 and len(set(cases)) == len(cases), "invalid batch list"
+    )
+    if len(cases) > 1:
+        require(
+            all(EXPERIMENTS[k][0][0] == "validation" for k in cases),
+            "only verified two-turn blocks may share a runner",
+        )
+    return [spec(case, n) for case in cases for n in range(len(EXPERIMENTS[case]))]
+
+
 def prepare(spec, namespace, *, write=True):
     data = load()[spec["cohort"]][: spec["count"]]
     rows = {}

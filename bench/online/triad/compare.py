@@ -249,8 +249,6 @@ def render(paths, folder, partial=False):
         case = record["case"]
         if case == "pilot":
             continue
-        label = "long" if case.startswith("long-") else case
-        block = groups.setdefault(label, {})
         meta[record["run"]] = dict(
             case=case,
             sha=record["commit"],
@@ -258,6 +256,11 @@ def render(paths, folder, partial=False):
             service=data["metrics"],
         )
         for item in data["results"]:
+            label = item["summary"]["case"]
+            require(label in case.split("+"), "unlisted block")
+            if label.startswith("long-"):
+                label = "long"
+            block = groups.setdefault(label, {})
             arm = item["summary"]["arm"]
             require(
                 arm not in block and seen.isdisjoint(item["first_blocks"]),

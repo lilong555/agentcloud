@@ -4,10 +4,30 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from bench.online.triad import audit, compare, design, plan, prompt, run
+from bench.online.triad import audit, compare, design, events, plan, prompt, run
 
 
 class TriadTests(unittest.TestCase):
+    def test_no_payload_in_events(self):
+        row = dict(
+            sequence=1, at="t", session_id="a", kind="tool.started", detail="private"
+        )
+        self.assertNotIn("private", events.project(row))
+        row.update(kind="signal.applied")
+        with self.assertRaises(RuntimeError):
+            events.project(row)
+        row.update(detail="PARKED")
+        self.assertEqual(events.project(row)[-1], "PARKED")
+
+    def test_run_grouping(self):
+        with patch.dict(plan.EXPERIMENTS, design.build(24)):
+            batches = plan.schedule("ref-1+medium-1")
+            self.assertEqual(len(batches), 6)
+            self.assertEqual(len({b["folder"] for b in batches}), 6)
+            for invalid in ("pilot+ref-1", "ref-1+ref-1", "long-b1+long-b0"):
+                with self.assertRaises(RuntimeError):
+                    plan.schedule(invalid)
+
     def test_counts_and_separation(self):
         data = plan.load()
         sessions = set()

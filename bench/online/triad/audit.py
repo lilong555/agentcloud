@@ -466,6 +466,28 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
         u["before_return"] for t in tasks for u in t["turns"] if u.get("before_return")
     ]
     programs = [s for s in snapshots if s["program_present"]]
+    telemetry = None
+    if spec["case"] != "pilot" or prefix + "events.jsonl" in z.namelist():
+        events = list(map(json.loads, z.read(prefix + "events.jsonl").splitlines()))
+        require(
+            [x[0] for x in events] == list(range(1, len(events) + 1)), "journal gaps"
+        )
+        kinds = Counter(x[4] for x in events)
+        for k in (
+            "model.registered",
+            "model.dispatching",
+            "model.first_token",
+            "model.completed",
+        ):
+            require(kinds[k] == len(raw), "unmatched model event " + k)
+        signals = Counter(x[6] for x in events if x[4] == "signal.applied")
+        require(bool(signals) == (arm == "J"), "wrong feedback path")
+        telemetry = dict(
+            events=len(events),
+            signals=dict(signals),
+            pending=kinds["signal.pending"],
+            binding_pending=kinds["native.binding_pending"],
+        )
     summary = dict(
         **spec,
         run=run_id,
@@ -497,6 +519,28 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
         suspends=sum(s["epoch"] for s in sessions),
         deleted=batch["cleaned"],
         tools=sum(s["tools"] for s in sessions),
+        events=telemetry,
+        pause_events=max(
+            [
+                r["after"]["pause_events"]
+                for t in tasks
+                for r in t["requests"]
+                if r["after"]
+            ],
+            default=None,
+        ),
+        initial_wait_s=stats(
+            d["capacity_wait_ms"] / 1000
+            for session in sessions
+            for d in session["admissions"]
+            if d["kind"] == "initial_admission"
+        ),
+        resume_wait_s=stats(
+            d["capacity_wait_ms"] / 1000
+            for session in sessions
+            for d in session["admissions"]
+            if d["kind"] == "resume_admission"
+        ),
         service=svc,
         resource=resources,
         **summarize(rows, duration),
@@ -529,10 +573,7 @@ def check(folder):
             "unverified run",
         )
         batches = json.loads(z.read("triad/results.json"))
-        specs = [
-            plan.spec(manifest["case"], i)
-            for i in range(len(plan.EXPERIMENTS[manifest["case"]]))
-        ]
+        specs = plan.schedule(manifest["case"])
         require(
             [x["folder"] for x in batches] == [x["folder"] for x in specs]
             and specs == manifest["specs"]
