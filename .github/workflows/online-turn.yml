@@ -128,6 +128,14 @@ jobs:
       - name: Verify the trace, cache isolation and policies
         if: env.STAGE == 'triad'
         run: python3 -m unittest discover -s tests/tooling -p test_online_triad.py -v
+      - name: Prepare independently salted SWE-Together prompts with the pinned Qwen4 encoder
+        if: startsWith(github.event.head_commit.message, '[triad swe-')
+        timeout-minutes: 12
+        env:
+          TRIAD_TITLE: ${{ github.event.head_commit.message }}
+        run: |
+          uv run --no-project --python 3.12 --with tiktoken==0.14.0 python -m bench.online.triad.history
+          python3 -m unittest discover -s tests/tooling -p test_online_flow.py -v
       - name: Prepare x86 gVisor MEMORY and verify placement slots
         if: env.STAGE != 'probe'
         run: |

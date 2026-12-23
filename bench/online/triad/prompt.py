@@ -228,6 +228,10 @@ class Inventory:
 
     def __getitem__(self, key):
         row = self.rows[key]
+        if "history" in row:
+            from bench.online import flow_inputs
+
+            return flow_inputs.ids_for(row["history"])
         tokens, _ = render(*row["args"])
         if token_hash(tokens) != key:
             raise ValueError("input drift")
@@ -236,6 +240,16 @@ class Inventory:
     def resolve(self, tokens, limit):
         key = token_hash(tokens)
         row = self.rows[key]
+        if "history" in row:
+            from bench.online import flow_inputs
+
+            if (
+                limit != row["limit"]
+                or limit != flow_inputs.LIMIT
+                or self[key] != tokens
+            ):
+                raise ValueError("unreviewed coding history")
+            return key, flow_inputs.body_for(row["history"]), None
         expected, content = render(*row["args"])
         if (
             tokens != expected

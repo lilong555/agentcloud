@@ -4,10 +4,64 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from bench.online.triad import audit, compare, design, events, plan, prompt, run
+from bench.online.triad import (
+    audit,
+    compare,
+    design,
+    events,
+    history,
+    plan,
+    prompt,
+    run,
+)
 
 
 class TriadTests(unittest.TestCase):
+    def test_secondary_corpus(self):
+        self.assertEqual(
+            len({history.workspace(str(a), i) for a in range(12) for i in range(20)}),
+            240,
+        )
+        self.assertEqual(history.operations([dict(name="Bash"), dict(name="Edit")]), 3)
+        with self.assertRaises(RuntimeError):
+            history.describe([])
+        self.assertTrue(
+            all(len(x["offsets"]) == 20 for x in plan.schedule("swe-1+swe-2"))
+        )
+
+    @unittest.skipUnless(
+        history.HISTORY.is_dir(), "requires pinned public history inputs on CI"
+    )
+    def test_historical_encoder_match(self):
+        import json
+
+        files = sorted(history.HISTORY.glob("*.json"))
+        self.assertGreaterEqual(len(files), 3)
+        blocks = set()
+        for f in files:
+            raw = json.loads(f.read_bytes())
+            cohort, inputs, rows, _ = history.prepare({}, raw["namespace"], raw)
+            self.assertEqual(len(cohort), 20)
+            self.assertEqual(len(rows), 146)
+            self.assertEqual(sum(len(x["calls"]) for x in cohort), 125)
+            self.assertEqual(sum(len(r[3]) for x in cohort for r in x["calls"]), 92)
+            self.assertEqual(
+                sum(r[2] is not None for x in cohort for r in x["calls"]), 35
+            )
+            self.assertTrue(blocks.isdisjoint(inputs["first_blocks"]))
+            blocks.update(inputs["first_blocks"])
+            with (
+                tempfile.TemporaryDirectory() as temp,
+                patch.object(prompt, "ROOT", Path(temp)),
+            ):
+                (Path(temp) / "index.json").write_text(json.dumps(rows))
+                inventory = prompt.Inventory()
+                for ref in inputs["sessions"][0]:
+                    k = ref["key"]
+                    key, _, fixed = inventory.resolve(inventory[k], ref["limit"])
+                    self.assertEqual(k, key)
+                    self.assertEqual(fixed, ref["m"])
+
     def test_no_payload_in_events(self):
         row = dict(
             sequence=1, at="t", session_id="a", kind="tool.started", detail="private"

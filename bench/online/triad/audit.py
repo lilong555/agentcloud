@@ -13,7 +13,7 @@ import zipfile
 
 from bench.online import audit, service
 from bench.online.live import require, save, stamp
-from bench.online.triad import plan, prompt, run
+from bench.online.triad import history, plan, prompt, run
 
 
 def equal(a, b):
@@ -198,6 +198,12 @@ def verify_task(t, state, source, refs, batch, book, seen):
             "duplicate or wrong attempt",
         )
         seen.add(r["attempt"])
+        if m is None:
+            require(
+                batch["cohort"] == "swe" and 0 < r["output"] <= ref["limit"],
+                "SWE decode boundary",
+            )
+            m = r["output"]
         require(
             r["digest"] == ref["key"] and r["prompt"] == n and r["output"] == m,
             "workload drift",
@@ -207,7 +213,11 @@ def verify_task(t, state, source, refs, batch, book, seen):
             all(
                 record[k] == r[k] for k in ("prompt", "output", "text_sha256", "finish")
             )
-            and record["first_kind"] == r["kind"] == "content"
+            and record["first_kind"] == r["kind"]
+            and (
+                r["kind"] == "content"
+                or (batch["cohort"] == "swe" and r["kind"] == "tool_arguments")
+            )
             and r["model_finish"] == record["raw_finish"],
             "backend mismatch",
         )
@@ -257,8 +267,13 @@ def verify_task(t, state, source, refs, batch, book, seen):
                 "proof receipt",
             )
             last = u["proof_at"]
+        expected_steps = (
+            [None] * history.operations(tools)
+            if batch["cohort"] == "swe"
+            else run.slices(tools)
+        )
         require(
-            [z["ms"] for z in r["steps"]] == run.slices(tools), "critical path mismatch"
+            [z["ms"] for z in r["steps"]] == expected_steps, "critical path mismatch"
         )
         for q in r["steps"]:
             seq += 1
@@ -271,7 +286,7 @@ def verify_task(t, state, source, refs, batch, book, seen):
                 <= stamp(op["started_at"])
                 <= stamp(op["finished_at"])
                 <= q["end"]
-                and q["end"] - q["start"] + 0.005 >= q["ms"] / 1000,
+                and q["end"] - q["start"] + 0.005 >= (q["ms"] or 0) / 1000,
                 "tool order",
             )
             last = q["end"]
@@ -288,6 +303,9 @@ def verify_task(t, state, source, refs, batch, book, seen):
                     trigger="first" if not j else "return" if direct else "auto",
                     prompt=n,
                     output=m,
+                    kind=r["kind"],
+                    finish=r["model_finish"],
+                    response=r["text_sha256"],
                     actor=r["actor"],
                     ttft=r["ttft"],
                     gate_ms=ms,
@@ -369,9 +387,12 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
     )
     inputs = read("inputs.json")
     namespace = f"{run_id}/{attempt}/{spec['folder']}"
-    require(
-        inputs == plan.prepare(spec, namespace, write=False), "token sequence mismatch"
-    )
+    if spec["cohort"] == "swe":
+        panel, expected, _, _ = history.prepare(spec, namespace, read("history.json"))
+    else:
+        expected = plan.prepare(spec, namespace, write=False)
+        panel = plan.load()[spec["cohort"]]
+    require(inputs == expected, "token sequence mismatch")
     require(blocks.isdisjoint(inputs["first_blocks"]), "cross-run cache reuse")
     blocks.update(inputs["first_blocks"])
     arm = batch["arm"]
@@ -440,7 +461,6 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
         and batch["first"] == read("start.json")["first"],
         "batch clocks",
     )
-    panel = plan.load()[spec["cohort"]]
     rows = []
     for t in tasks:
         i = t["index"]

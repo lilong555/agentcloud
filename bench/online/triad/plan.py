@@ -29,6 +29,11 @@ FREEZE = SOURCE.with_name("freeze.json")
 if FREEZE.exists():
     EXPERIMENTS.update(json.loads(FREEZE.read_bytes())["cases"])
 
+# Secondary content transfer only. Keep the natural decode budget separate.
+for k, order in enumerate((("B0", "B1", "J"), ("B1", "J", "B0"), ("J", "B0", "B1"))):
+    EXPERIMENTS[f"swe-{k + 1}"] = [("swe", 8411 + k, 3.0, a, 20) for a in order]
+EXPERIMENTS["swe-ref"] = [("swe", 8414, 21.0, a, 20) for a in ("J", "B1", "B0")]
+
 
 def load():
     data = SOURCE.read_bytes()
@@ -75,7 +80,8 @@ def schedule(label):
     )
     if len(cases) > 1:
         require(
-            all(EXPERIMENTS[k][0][0] == "validation" for k in cases),
+            len({EXPERIMENTS[k][0][0] for k in cases}) == 1
+            and EXPERIMENTS[cases[0]][0][0] in ("validation", "swe"),
             "only verified two-turn blocks may share a runner",
         )
     return [spec(case, n) for case in cases for n in range(len(EXPERIMENTS[case]))]

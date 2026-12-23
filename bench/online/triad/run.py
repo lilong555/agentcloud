@@ -10,7 +10,7 @@ from bench.online import live, native, field, context_run, audit
 from bench.online.live import require, save
 from bench.online.native_worker import text_hash
 from bench.online.qwen import MODEL
-from bench.online.triad import events, plan, prompt
+from bench.online.triad import events, history, plan, prompt
 from runtime.client import Client, CloudError
 
 ROOT = live.OUT / "triad"
@@ -104,7 +104,13 @@ def inference(c, sid, epoch, arm, logical, ref, inventory, terminal):
             pass
         raise
     require(
-        (result["prompt"], result["output"]) == (ref["n"], ref["m"]), "changed work"
+        result["prompt"] == ref["n"]
+        and (
+            0 < result["output"] <= ref["limit"]
+            if ref["m"] is None
+            else result["output"] == ref["m"]
+        ),
+        "changed work",
     )
     ms = None
     snap = None
@@ -271,7 +277,17 @@ def play(base, token, folder, spec, first, i, session, refs, inventory):
                     require(live.memory(c, sid, epoch) == proof, "MEMORY proof changed")
                     current["ram_match"] = True
                     current["proof_at"] = time.time()
-                r["steps"] = controlled_tool(c, sid, epoch, j, tools)
+                if spec["cohort"] == "swe":
+                    r["steps"] = history.inert_batch(
+                        c,
+                        sid,
+                        epoch,
+                        j,
+                        inventory.rows[ref["key"]]["history"],
+                        inventory.rows[refs[j + 1]["key"]]["history"],
+                    )
+                else:
+                    r["steps"] = controlled_tool(c, sid, epoch, j, tools)
             if j + 1 == len(steps) or steps[j + 1][2] is not None:
                 current["end"] = time.time()
                 current["window"] = None
@@ -298,10 +314,15 @@ def play(base, token, folder, spec, first, i, session, refs, inventory):
 def trial(spec, private, namespace):
     folder = ROOT / spec["folder"]
     require(shutil.disk_usage(".").free >= 5 * 2**30, "disk guard")
-    inventory = plan.prepare(spec, namespace)
+    if spec["cohort"] == "swe":
+        cases, inventory, rows, raw = history.prepare(spec, namespace)
+        save(prompt.ROOT / "index.json", rows)
+        save(folder / "history.json", raw)
+    else:
+        inventory = plan.prepare(spec, namespace)
+        cases = plan.load()[spec["cohort"]][: spec["count"]]
     save(folder / "inputs.json", inventory)
     save(folder / "spec.json", spec)
-    cases = plan.load()[spec["cohort"]][: spec["count"]]
     print("Begin", spec, flush=True)
     with native.frontend(
         folder / "engine",

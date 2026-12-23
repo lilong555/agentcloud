@@ -145,10 +145,14 @@ async def serve(model_path, ledger, capacity):
         # This worker recognizes exact token sequences only. Never forward
         # caller headers, model options, leases, or arbitrary text to the NPU.
         requested = request["stop_conditions"]["max_tokens"]
+        fixed = False
         if triad:
-            prompt, chat, requested = inventory.resolve(
+            prompt, chat, work = inventory.resolve(
                 list(request["token_ids"]), requested
             )
+            fixed = work is not None
+            if fixed:
+                requested = work
         elif flow:
             prompt, chat = inventory.resolve(list(request["token_ids"]), requested)
         else:
@@ -169,7 +173,7 @@ async def serve(model_path, ledger, capacity):
             return_tokens_as_token_ids=True,
         )
         count = 0
-        if triad:
+        if fixed:
             payload.update(min_tokens=requested, ignore_eos=True)
         started = time.time()
         first = None
@@ -209,7 +213,7 @@ async def serve(model_path, ledger, capacity):
                     text += delta
                     finish = choice.get("finish_reason") or finish
                     if tokens or delta:
-                        if triad and first is not None and text != delta:
+                        if fixed and first is not None and text != delta:
                             # Bound legacy Go SSE framing overhead while forwarding the
                             # first visible chunk immediately and preserving all IDs.
                             pending_ids.extend(tokens)
@@ -229,7 +233,7 @@ async def serve(model_path, ledger, capacity):
             and usage["prompt_tokens"] == expected
             and usage["completion_tokens"] == count
             and 0 < count <= requested
-            and (not triad or count == requested)
+            and (not fixed or count == requested)
         ):
             raise ValueError(
                 f"upstream stream mismatch done={done} finish={finish} count={count} "

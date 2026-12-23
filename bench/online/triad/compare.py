@@ -66,7 +66,7 @@ def inputs(data):
             r["turn"],
             r["trigger"],
             r["prompt"],
-            r["output"],
+            r["output"] if data["summary"]["cohort"] != "swe" else None,
             r["user"],
         )
         for r in data["rows"]
@@ -96,7 +96,7 @@ def match(block):
             and inputs(candidate) == inputs(reference),
             "unmatched causal work",
         )
-    if reference["summary"]["cohort"] == "validation":
+    if reference["summary"]["cohort"] in ("validation", "swe"):
         require(
             len({x["summary"]["run"] for x in block.values()}) == 1, "different Runners"
         )
@@ -286,15 +286,40 @@ def render(paths, folder, partial=False):
     if "long" in groups:
         out["long"] = paired_summary([groups["long"]])
         out["long_sensitivity"] = sensitivity([groups["long"]])
+    natural = {k: v for k, v in groups.items() if k.startswith("swe-")}
+    if natural:
+        out["natural"] = {}
+        for label, block in natural.items():
+            aligned = list(zip(*(block[a]["rows"] for a in ARMS), strict=True))
+            shifts = {
+                key: sum(len({r[key] for r in trio}) != 1 for trio in aligned)
+                for key in ("response", "output", "kind", "finish")
+            }
+            out["natural"][label] = dict(
+                differing=shifts,
+                matched=len(aligned),
+                all_text_direct=sum(
+                    all(r["kind"] == "content" for r in trio)
+                    for trio in aligned
+                    if trio[0]["trigger"] != "auto"
+                ),
+                paired=paired_summary([block]),
+            )
+        if all("swe-" + str(i) in natural for i in (1, 2, 3)):
+            out["natural_burst"] = paired_summary(
+                [natural[f"swe-{i}"] for i in (1, 2, 3)]
+            )
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "direct.csv").open("w", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
         writer.writerow(
-            ["case", "session", "turn", "trigger", "input", "output"]
+            ["case", "session", "turn", "trigger", "input"]
             + [
                 f"{a}_{name}"
                 for a in ARMS
                 for name in (
+                    "output",
+                    "kind",
                     "ttft_s",
                     "turn_s",
                     "admission_ms",
@@ -316,12 +341,13 @@ def render(paths, folder, partial=False):
                         x["turn"],
                         x["trigger"],
                         x["prompt"],
-                        x["output"],
                     ]
                     + [
-                        "" if r[k] is None else round(r[k], 6)
+                        "" if r[k] is None else r[k] if k == "kind" else round(r[k], 6)
                         for r in rows
                         for k in (
+                            "output",
+                            "kind",
                             "ttft",
                             "turn_s",
                             "gate_ms",

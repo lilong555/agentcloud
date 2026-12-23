@@ -6,6 +6,25 @@ on:
 permissions:
   contents: read
 jobs:
+  coding-histories:
+    if: contains(github.event.head_commit.message, '[history-test]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify public SWE-Together inputs and cache isolation without access to inference
+        env:
+          TRIAD_TITLE: '[triad swe-1] check'
+        run: |
+          uv run --no-project --python 3.12 --with tiktoken==0.14.0 python -m bench.online.triad.history
+          python3 -m unittest discover -s tests/tooling -p "test_online_flow.py" -v
+          python3 -m unittest discover -s tests/tooling -p "test_online_triad.py" -v
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 20
