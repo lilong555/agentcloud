@@ -275,7 +275,7 @@ def render(paths, folder, partial=False):
         data = json.loads(p.read_bytes())
         record = data["manifest"]
         case = record["case"]
-        if case == "pilot":
+        if case in ("pilot", "aa"):
             continue
         observed = {
             k: v

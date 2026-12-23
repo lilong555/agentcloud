@@ -118,7 +118,7 @@ def check_report(paths, output, primary=True):
     contrasts = {}
     for path in paths:
         for label, arm, requests, x in recompute(path):
-            if label == "pilot":
+            if label in ("pilot", "aa"):
                 continue
             check((label, arm) not in verified, "duplicate Runner")
             verified[label, arm] = x

@@ -98,6 +98,13 @@ class TriadTests(unittest.TestCase):
         self.assertEqual(events.project(row)[-1], "PARKED")
 
     def test_run_grouping(self):
+        if plan.FREEZE.exists():
+            aa = plan.schedule("aa")
+            self.assertEqual(
+                [x["seed"] for x in aa], [7303] * 3 + [7309] * 3 + [7306] * 3
+            )
+            self.assertEqual({x["arm"] for x in aa}, {"B1"})
+            self.assertEqual(len({x["folder"] for x in aa}), 9)
         with patch.dict(plan.EXPERIMENTS, design.build(24)):
             batches = plan.schedule("ref-1+medium-1")
             self.assertEqual(len(batches), 6)

@@ -28,6 +28,13 @@ EXPERIMENTS = {"pilot": PILOT}
 FREEZE = SOURCE.with_name("freeze.json")
 if FREEZE.exists():
     EXPERIMENTS.update(json.loads(FREEZE.read_bytes())["cases"])
+    # A/A diagnostic. Use the still-unseen third seed of each rate. Within
+    # each rate B1 runs three times with the same closed-loop source work.
+    EXPERIMENTS["aa"] = [
+        next(row for row in EXPERIMENTS[k + "-3"] if row[3] == "B1")
+        for k in ("ref", "half", "medium")
+        for _ in range(3)
+    ]
 
 # Secondary content transfer only. Keep the natural decode budget separate.
 for k, order in enumerate((("B0", "B1", "J"), ("B1", "J", "B0"), ("J", "B0", "B1"))):
