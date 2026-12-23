@@ -18,6 +18,19 @@ from bench.online.triad import (
 
 
 class TriadTests(unittest.TestCase):
+    def test_pending_is_attributed_to_own_final_only(self):
+        tasks = [
+            dict(session="a", completed=100, requests=[dict(sent=101, done=104)]),
+            dict(session="b", completed=110, requests=[dict(sent=111, done=114)]),
+        ]
+        events = [
+            [i, "1970-01-01T00:01:42Z", sid, 1, "signal.pending", "RUNNING", None]
+            for i, sid in enumerate(("a", "b"))
+        ]
+        self.assertEqual(
+            audit.pending_phases(events, tasks), dict(during_final=1, business=1)
+        )
+
     def test_distinguish_critical_path_from_wall_union(self):
         self.assertEqual(population.union([[-25, 10, 0], [-10, 31, 1]]), 56)
         data = plan.load()

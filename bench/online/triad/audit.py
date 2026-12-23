@@ -118,6 +118,52 @@ def validate_snapshot(s, arm):
         )
 
 
+def pending_phases(events, tasks):
+    windows = {
+        t["session"]: (
+            t["completed"],
+            t["requests"][-1]["sent"],
+            t["requests"][-1]["done"],
+        )
+        for t in tasks
+    }
+    phases = Counter()
+    for _, at, sid, _, kind, _, _ in events:
+        if kind != "signal.pending":
+            continue
+        end, begin, done = windows[sid]
+        t = stamp(at)
+        if begin <= t <= done:
+            phases["during_final"] += 1
+        elif t < end:
+            phases["business"] += 1
+        else:
+            phases["other_teardown"] += 1
+    return dict(phases)
+
+
+def competition(tasks, states, rows):
+    """Count other sessions still awaiting their initial Actor after first inference."""
+    boundaries = {}
+    for t in tasks:
+        start = t["requests"][0]["done"]
+        initial = next(
+            x
+            for x in states[t["session"]]["admissions"]
+            if x["kind"] == "initial_admission"
+        )
+        boundaries[t["index"]] = (start, stamp(initial["ready_at"]))
+    for row in rows:
+        sent = tasks[row["session"]]["requests"][row["call"]]["sent"]
+        row["post_inference_waiting"] = sum(
+            x <= sent < y and i != row["session"] for i, (x, y) in boundaries.items()
+        )
+        row["other_open"] = sum(
+            t["start"] <= sent < t["completed"] and t["index"] != row["session"]
+            for t in tasks
+        )
+
+
 def verify_task(t, state, source, refs, batch, book, seen):
     i = t["index"]
     arm = batch["arm"]
@@ -476,6 +522,7 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
             )
         )
     require(not book, "orphan model work")
+    competition(tasks, states, rows)
     require(all(t["create_sent"] - t["start"] < 1 for t in tasks), "arrival fidelity")
     svc = measure_service(samples, batch)
     duration = batch["completed"] - batch["first"]
@@ -506,6 +553,7 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
             events=len(events),
             signals=dict(signals),
             pending=kinds["signal.pending"],
+            pending_by_phase=pending_phases(events, tasks),
             binding_pending=kinds["native.binding_pending"],
         )
     summary = dict(
@@ -518,6 +566,9 @@ def batch_audit(z, batch, samples, seen, blocks, run_id, attempt):
         ordinary_output=sum(x["output"] for x in rows),
         max_lag=max(t["create_sent"] - t["start"] for t in tasks),
         retries=sum(len(x["pre_stream_rejections"]) for x in raw),
+        max_post_inference_waiting=max(r["post_inference_waiting"] for r in rows),
+        max_other_open=max(r["other_open"] for r in rows),
+        gate=stats(r["gate_ms"] for r in rows if r["gate_ms"] is not None),
         windows_min=60 * len(tasks) / duration,
         session_s=stats(t["completed"] - t["start"] for t in tasks),
         active_s=stats(
