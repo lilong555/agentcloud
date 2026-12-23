@@ -36,6 +36,14 @@ jobs:
           python-version: '3.13'
       - name: Fetch locked source and apply delivery
         run: python3 scripts/upstream.py --fetch substrate dynamo
+      - name: Compare upstream ThunderAgent with the unmodified feedback-off policy
+        if: contains(github.event.head_commit.message, '[parity]')
+        run: |
+          mkdir -p artifacts/triad
+          rustup toolchain install 1.96.1 --profile minimal
+          cargo +1.96.1 run --locked --manifest-path bench/online/triad/parity/Cargo.toml \
+            --target-dir artifacts/triad/target -j 2 | tee artifacts/triad/parity.json
+          python3 -c 'import json; assert json.load(open("artifacts/triad/parity.json"))["differences"] == 0'
       - name: Contract and runtime verification
         run: make check GO=go
       - name: Verify complete source delivery
@@ -64,6 +72,7 @@ jobs:
         with:
           name: verification-evidence
           path: |
+            artifacts/triad/parity.json
             docs/evidence/local-contract.json
             docs/evidence/replay-demo.json
             docs/evidence/source-reproduction.json
