@@ -130,6 +130,36 @@ def check_rows(case, block, observations):
         )
 
 
+def check_long_returns(rows, triggers):
+    expected = {
+        (i, j, c[2])
+        for i, s in enumerate(plan.load()["core"])
+        for j, c in enumerate(s["calls"])
+        if (c[2] or 0) > 600000
+    }
+    lookup = {(r["session"], r["turn"]): r for r in triggers}
+    require(len(rows) == len(expected) * len(ARMS), "long return denominator")
+    for a in ARMS:
+        actual = {(r["session"], r["call"], r["gap_ms"]) for r in rows if r["arm"] == a}
+        require(actual == expected, "missing or changed long return")
+    for r in rows:
+        a = r["arm"]
+        require(
+            (r["program_before"] is None) == (a == "B0")
+            and (r["program_after"] is None) == (a == "B0")
+            and (
+                r["ram_match"] is True
+                if r["resumed_in_turn"]
+                else r["ram_match"] is None
+            ),
+            "inconsistent return evidence",
+        )
+        x = lookup[r["session"], r["turn"]]
+        near(r["ttft_s"], x[a + "_ttft_s"])
+        if a != "B0":
+            near(r["admission_ms"], x[a + "_admission_ms"])
+
+
 def read_tables(path, complete=True):
     sources = json.loads((path / "sources.json").read_bytes())
     stored = json.loads((path / "contrasts.json").read_bytes())
@@ -190,6 +220,8 @@ def read_tables(path, complete=True):
         )
     for name, group in blocks.items():
         check_rows(name, group, direct[name])
+    if "long" in blocks:
+        check_long_returns(table(path / "returns.csv"), direct["long"])
     if aa:
         for metrics in stored["repeatability"]["repeats"].values():
             same = [x for x in aa if x["seed"] == metrics["seed"]]

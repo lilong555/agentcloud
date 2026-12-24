@@ -10,7 +10,7 @@ from statistics import mean
 import tempfile
 import zipfile
 
-from bench.online.live import require, save
+from bench.online.live import require, save, stamp
 from bench.online.triad import (
     audit,
     compare,
@@ -60,6 +60,28 @@ def device_totals(path, z):
     return dict(expected, samples=samples, sampling_errors=errors, unassigned=delta)
 
 
+def renewal(events, sid, start, arrival, dispatch, end):
+    """Attribute only the same session's journal entries to this return interval."""
+    times = [
+        (stamp(row[1]), row[4])
+        for row in events
+        if row[2] == sid and row[4] in ("signal.applied", "signal.pending")
+    ]
+    pending = [
+        t for t, kind in times if start <= t < dispatch and kind == "signal.pending"
+    ]
+    resumed = [
+        t for t, kind in times if arrival <= t < end and kind == "signal.applied"
+    ]
+    return dict(
+        pending_idle=sum(t < arrival for t in pending),
+        pending_reentry=sum(t >= arrival for t in pending),
+        first_pending_since_end_s=min(pending) - start if pending else None,
+        last_pending_from_arrival_s=max(pending) - arrival if pending else None,
+        first_applied_from_arrival_s=min(resumed) - arrival if resumed else None,
+    )
+
+
 def footprint(z, spec, rows):
     """Before-return charges are point samples, separate from accumulated capacity."""
     root = "triad/" + spec["folder"] + "/"
@@ -71,10 +93,43 @@ def footprint(z, spec, rows):
     # Only the union of the affected calls is exported, together with the
     # matched controls. Offset and first-fragment clocks use the same origin.
     by_index = {t["index"]: t for t in tasks}
+    events = (
+        list(map(json.loads, z.read(root + "events.jsonl").splitlines()))
+        if spec["cohort"] == "core" and spec["arm"] == "J"
+        else []
+    )
     for r in rows:
         task = by_index[r["session"]]
-        sent = task["requests"][r["call"]]["sent"]
+        request = task["requests"][r["call"]]
+        sent = request["sent"]
         r["turn_to_dispatch_s"] = sent - task["turns"][r["turn"]]["arrival"]
+        turn = task["turns"][r["turn"]]
+        if r["trigger"] == "return" and turn["gap_ms"] > 600000:
+            snapshot = task["turns"][r["turn"] - 1].get("before_return") or {}
+            r["long_return"] = dict(
+                arm=spec["arm"],
+                session=r["session"],
+                turn=r["turn"],
+                call=r["call"],
+                gap_ms=turn["gap_ms"],
+                actor=r["actor"],
+                program_before=snapshot.get("program_present"),
+                state_before=snapshot.get("state"),
+                fresh_before=snapshot.get("fresh"),
+                program_after=(request["after"] or {}).get("program_present"),
+                admission_ms=r["gate_ms"],
+                ttft_s=r["ttft"],
+                resumed_in_turn="resume_start" in turn,
+                ram_match=turn.get("ram_match"),
+                **renewal(
+                    events,
+                    task["session"],
+                    task["turns"][r["turn"] - 1]["end"],
+                    turn["arrival"],
+                    sent,
+                    turn["end"],
+                ),
+            )
     final = [t["requests"][-1] for t in tasks]
     snaps = [
         u["before_return"]
@@ -363,6 +418,16 @@ def extract(paths, population_path, parity_path, out, partial=False):
     all_arms = Counter(x["case"] for x in rows)
     require(all_arms["pilot"] == 3 and (partial or all_arms["aa"] == 9), "case count")
     table(out / "batches.csv", rows)
+    if "long" in groups:
+        table(
+            out / "returns.csv",
+            [
+                r["long_return"]
+                for a in plan.ARMS
+                for r in groups["long"][a]
+                if "long_return" in r
+            ],
+        )
     delays = list(delayed_trios(groups))
     if delays:
         table(out / "delays.csv", delays)

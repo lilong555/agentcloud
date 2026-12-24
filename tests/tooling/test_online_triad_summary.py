@@ -7,6 +7,28 @@ from bench.online.triad import compare, evidence, plan, reproduce
 
 
 class Publication(unittest.TestCase):
+    def test_renewal_uses_own_session_and_open_right_endpoint(self):
+        events = [
+            [i, f"1970-01-01T00:00:{i:02d}Z", sid, 1, "signal." + action]
+            for i, sid, action in (
+                (1, "a", "pending"),
+                (2, "b", "pending"),
+                (3, "a", "pending"),
+                (4, "a", "pending"),
+                (6, "a", "pending"),
+                (7, "a", "applied"),
+            )
+        ]
+        result = evidence.renewal(events, "a", 2, 4, 6, 8)
+        self.assertEqual(result["pending_idle"], 1)
+        self.assertEqual(result["pending_reentry"], 1)
+        self.assertEqual(result["first_pending_since_end_s"], 1)
+        self.assertEqual(result["last_pending_from_arrival_s"], 0)
+        self.assertEqual(result["first_applied_from_arrival_s"], 3)
+        self.assertIsNone(
+            evidence.renewal(events, "a", 2, 4, 6, 7)["first_applied_from_arrival_s"]
+        )
+
     def test_ordered_bootstrap_weights_equal_each_rate(self):
         # Three rates can differ in level while having no within-rate variation.
         self.assertEqual(
