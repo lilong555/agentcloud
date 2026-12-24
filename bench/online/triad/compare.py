@@ -379,6 +379,29 @@ def render(paths, folder, partial=False):
         keys = ("swe-ref", "swe-ref2", "swe-ref3")
         if all(k in natural for k in keys):
             out["natural_reference"] = paired_summary([natural[k] for k in keys])
+        short = [f"swe-fast-{i}" for i in (1, 2, 3)]
+        if all(k in natural for k in short):
+            for i, k in enumerate(short, 1):
+                for a in ARMS:
+                    x, y = natural[k][a], natural[f"swe-{i}"][a]
+                    require(
+                        inputs(x) == inputs(y)
+                        and all(
+                            x["summary"][p] == y["summary"][p]
+                            for p in (
+                                "slot",
+                                "seed",
+                                "slots",
+                                "actor_mib",
+                                "capacity",
+                                "offsets",
+                            )
+                        )
+                        and x["summary"]["short_timeout"]
+                        and not y["summary"]["short_timeout"],
+                        "history timing comparison",
+                    )
+            out["natural_short_timeout"] = paired_summary([natural[k] for k in short])
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "direct.csv").open("w", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")

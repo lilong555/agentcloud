@@ -22,6 +22,7 @@ CASES["main"] = [k for x in RATES for k in CASES[x]]
 CASES["long"] = ["long"]
 CASES["swe-ref"] = ["swe-ref", "swe-ref2", "swe-ref3"]
 CASES["swe-burst"] = ["swe-1", "swe-2", "swe-3"]
+CASES["swe-fast"] = [f"swe-fast-{n}" for n in (1, 2, 3)]
 TERMS = ("users_p95", "turns_p95", "windows_min", "users_mean")
 ARMS = plan.ARMS
 
@@ -214,8 +215,13 @@ def read_tables(path, complete=True):
             blocks[name][s["arm"]] = r
     require(set(direct) == set(blocks), "trigger coverage")
     if complete:
+        expected = {
+            k for name, values in CASES.items() if name != "swe-fast" for k in values
+        }
+        if set(blocks) & set(CASES["swe-fast"]):
+            expected.update(CASES["swe-fast"])
         require(
-            set(blocks) == {k for v in CASES.values() for k in v} and len(aa) == 9,
+            set(blocks) == expected and len(aa) == 9,
             "incomplete trial set",
         )
     for name, group in blocks.items():

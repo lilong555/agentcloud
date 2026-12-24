@@ -46,6 +46,7 @@ if FREEZE.exists():
 # Secondary content transfer only. Keep the natural decode budget separate.
 for k, order in enumerate((("B0", "B1", "J"), ("B1", "J", "B0"), ("J", "B0", "B1"))):
     EXPERIMENTS[f"swe-{k + 1}"] = [("swe", 8411 + k, 3.0, a, 20) for a in order]
+    EXPERIMENTS[f"swe-fast-{k + 1}"] = list(EXPERIMENTS[f"swe-{k + 1}"])
 EXPERIMENTS["swe-ref"] = [("swe", 8414, 21.0, a, 20) for a in ("J", "B1", "B0")]
 for k, order in enumerate((("B1", "B0", "J"), ("B0", "J", "B1"))):
     EXPERIMENTS[f"swe-ref{k + 2}"] = [("swe", 8415 + k, 21.0, a, 20) for a in order]
@@ -85,7 +86,7 @@ def spec(case, n):
         slots=2 if two else SLOTS,
         actor_mib=896 if two else MIB,
         capacity=CAPACITY,
-        short_timeout=case.startswith(("fast-", "two-")),
+        short_timeout=case.startswith(("fast-", "two-", "swe-fast-")),
         folder=f"{case}-{n}-{arm}",
     )
 
@@ -93,7 +94,16 @@ def spec(case, n):
 def schedule(label):
     cases = label.split("+")
     require(
-        1 <= len(cases) <= 2 and len(set(cases)) == len(cases), "invalid batch list"
+        (
+            1 <= len(cases) <= 2
+            or label
+            in {
+                "two-1+two-2+two-3",
+                "swe-fast-1+swe-fast-2+swe-fast-3",
+            }
+        )
+        and len(set(cases)) == len(cases),
+        "invalid batch list",
     )
     if len(cases) > 1:
         require(

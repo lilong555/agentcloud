@@ -42,10 +42,27 @@ class TriadTests(unittest.TestCase):
                         (slots, memory, short),
                         (y["slots"], y["actor_mib"], y["short_timeout"]),
                     )
-        for label in ("two-1+fast-1", "reverse-1+two-1", "aa+burst-1"):
+        for label in (
+            "two-1+fast-1",
+            "reverse-1+two-1",
+            "aa+burst-1",
+            "ref-1+ref-2+ref-3",
+        ):
             with self.assertRaises(RuntimeError):
                 plan.schedule(label)
         swe = [plan.schedule(k) for k in ("swe-ref", "swe-ref2", "swe-ref3")]
+        self.assertEqual(len(plan.schedule("two-1+two-2+two-3")), 9)
+        quick = plan.schedule("swe-fast-1+swe-fast-2+swe-fast-3")
+        normal = [r for i in (1, 2, 3) for r in plan.schedule(f"swe-{i}")]
+        for x, y in zip(quick, normal, strict=True):
+            self.assertTrue(x["short_timeout"] and not y["short_timeout"])
+            self.assertTrue(
+                all(
+                    x[k] == y[k]
+                    for k in x
+                    if k not in {"case", "folder", "short_timeout"}
+                )
+            )
         for column in zip(*swe, strict=True):
             self.assertCountEqual([x["arm"] for x in column], plan.ARMS)
             self.assertEqual({x["mean_step"] for x in column}, {21.0})
